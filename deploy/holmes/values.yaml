@@ -94,5 +94,7 @@ containerSecurityContext:
 commonLabels:
   openkubes.io/evaluation: okai
 dnsConfig:
+  enabled: true
+  policy: ClusterFirst
   options:
     - {name: ndots, value: "1"}

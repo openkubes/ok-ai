@@ -50,6 +50,8 @@ class PrivateListenerTests(unittest.TestCase):
 
         with TestClient(routed, base_url="https://localhost:9999") as client:
             self.assertEqual(503, client.get("/readyz").status_code)
+            self.assertEqual(503, client.post("/v1/investigate_workload", json=payload,
+                                              headers=headers("console", "console")).status_code)
 
 
 class CoreSnapshotTests(unittest.TestCase):

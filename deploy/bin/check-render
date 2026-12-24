@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Check security-relevant drift against the pinned Holmes chart and facade chart."""
+from pathlib import Path
+import subprocess as sp
+import sys
+
+import yaml
+
+
+def render(*arguments, valid=True):
+    result = sp.run(["helm", "template", *arguments, "-n", "okai-diagnostics-eval"],
+                    capture_output=True, text=True, timeout=30)
+    if not valid:
+        if result.returncode == 0:
+            raise ValueError(f"unsafe policy rendered: {arguments}")
+        return
+    result.check_returncode()
+    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+
+def find(resources, kind, name):
+    return next(doc for doc in resources if doc["kind"] == kind and doc["metadata"]["name"] == name)
+
+
+def main(archive):
+    root = Path(__file__).resolve().parents[2]
+    base = ["okai", archive, "-f", str(root / "deploy/holmes/values.yaml")]
+    dark = render(*base)
+    live = render(*base, "-f", str(root / "deploy/holmes/approved-model.values.yaml"))
+    for resource in dark:
+        assert resource["kind"] not in {"ClusterRole", "Role", "RoleBinding", "ClusterRoleBinding", "ServiceAccount"}
+    dark_pod = find(dark, "Deployment", "okai-holmes")["spec"]["template"]["spec"]
+    live_pod = find(live, "Deployment", "okai-holmes")["spec"]["template"]["spec"]
+    assert dark_pod["dnsConfig"]["options"] == [{"name": "ndots", "value": "1"}]
+    assert dark_pod["serviceAccountName"] == "okai-holmes-no-api"
+    assert not dark_pod.get("initContainers") and len(dark_pod["containers"]) == 1
+    assert find(dark, "Service", "okai-holmes")["spec"]["ports"][0]["targetPort"] == 5050
+    assert dark_pod["containers"][0]["image"].endswith(
+        "@sha256:4003351d21897f36d0b30b68a69574683f944246e018415bf90a600992de5a9a")
+    provider_key, = [env for env in live_pod["containers"][0]["env"] if env["name"] == "ANTHROPIC_API_KEY"]
+    live_pod["containers"][0]["env"].remove(provider_key)
+    assert provider_key["valueFrom"]["secretKeyRef"] == {"name": "okai-holmes-anthropic", "key": "apiKey"}
+    assert live_pod == dark_pod
+    facade = ["okai-facade", str(root / "deploy/facade"), "--set", "image=okai-facade:local,localImage=true"]
+    policy = find(render(*facade), "NetworkPolicy", "okai-facade")["spec"]
+    assert "ingress" not in policy and policy["policyTypes"] == ["Ingress", "Egress"]
+    assert len(policy["egress"]) == 2 and all(rule["to"] and rule["ports"] for rule in policy["egress"])
+    for value in (
+        "clientPeers[0].ipBlock.cidr=0.0.0.0/0",
+        "nativeClientPeers[0].ipBlock.cidr=0.0.0.0/1",
+        "producerEgress[0].to[0].ipBlock.cidr=192.0.2.1/32",
+        "producerEgress[0].ports[0].port=8443",
+    ):
+        render(*facade, "--set", value, valid=False)
+    print("Pinned Holmes DNS, private runtime and model overlay verified. Empty ingress and unsafe policy renders checked.")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

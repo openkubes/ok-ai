@@ -6,8 +6,8 @@
   {{- end }}
   {{- include "okai.validatePeers" .to }}
   {{- range .ports }}
-    {{- if or (not .port) .endPort }}
-      {{- fail "Producer egress requires explicit individual ports" }}
+    {{- if or (not .port) .endPort (ne (default "TCP" .protocol) "TCP") }}
+      {{- fail "Producer egress requires explicit individual TCP ports" }}
     {{- end }}
   {{- end }}
 {{- end }}
