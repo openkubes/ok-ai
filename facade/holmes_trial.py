@@ -24,6 +24,7 @@ from app import (
 REF_SOURCE = "wp02-recorded-fixture"
 LIVE_REF_SOURCE = "wp04b-live-synthetic"
 DEVELOPMENT_MEMORY_TYPE = "development-memory-observation"
+RECORDED_HISTORY_SOURCE = "wp14-recorded-synthetic-history"
 SERVICE_NO_ENDPOINTS = "The Service has no ready endpoints for its configured selector."
 ABSTENTION = "INSUFFICIENT_EVIDENCE: The authorized observations do not support a finding."
 CAPABILITIES = {
@@ -56,6 +57,7 @@ class Observation:
     source: str = REF_SOURCE
     event_provenance: dict[str, str] | None = None
     log_provenance: dict[str, str] | None = None
+    history_provenance: dict[str, str] | None = None
 
     @property
     def verification_data(self) -> dict:
@@ -63,6 +65,8 @@ class Observation:
             return {**self.facts, "event_provenance": self.event_provenance}
         if self.log_provenance is not None:
             return {**self.facts, "log_provenance": self.log_provenance}
+        if self.history_provenance is not None:
+            return {**self.facts, "history_provenance": self.history_provenance}
         return self.facts
 
     @property
@@ -99,6 +103,9 @@ def consume_task_exception(task: asyncio.Task) -> None:
 
 
 def release_packet(target: Target, capture: Capture) -> dict[str, Any]:
+    if (any(item.source == RECORDED_HISTORY_SOURCE or item.history_provenance is not None for item in capture.observations)
+            or any(item.source == RECORDED_HISTORY_SOURCE for item in capture.incomplete_evidence)):
+        raise ValueError("recorded synthetic history cannot enter a proposal packet")
     ids: set[str] = set()
     facts = []
     for observation in capture.observations:
@@ -124,13 +131,16 @@ def release_packet(target: Target, capture: Capture) -> dict[str, Any]:
 class HolmesWorkloadTrial:
     """The facade owns grants, release, cancellation, and publishing. The model proposes a code."""
 
-    def __init__(self, *, target_grants, release_grants, collect, propose, verify, timeout=30, cleanup_timeout=12, live_release=None):
+    def __init__(self, *, target_grants, release_grants, collect, propose, verify, timeout=30, cleanup_timeout=12, live_release=None, recorded_history=False):
         if not 0 < timeout <= MAX_AGENT_TIMEOUT_SECONDS:
             raise ValueError("the investigation requires a bounded execution timeout")
         if not 0 < cleanup_timeout <= 30:
             raise ValueError("the evaluation requires a bounded cleanup timeout")
         self.target_grants = frozenset(target_grants)
         self.release_grants = frozenset(release_grants)
+        if recorded_history and live_release is not None:
+            raise ValueError("Recorded synthetic history cannot use the live release path")
+        self.recorded_history = recorded_history
         self.live_release = live_release
         self.collect = collect
         self.propose = propose
@@ -146,9 +156,13 @@ class HolmesWorkloadTrial:
         if grant not in self.target_grants:
             audit_consumer(request, "wp02_target_denied")
             raise diagnostic_error(403, "forbidden", "workload is outside the evaluation grant")
-        if grant not in self.release_grants:
+        if not self.recorded_history and grant not in self.release_grants:
             audit_consumer(request, "wp02_release_denied")
             raise diagnostic_error(403, "forbidden", "model data release is not authorized for this evaluation")
+        if self.recorded_history:
+            if self.live_release is not None:
+                raise diagnostic_error(403, "model_release_closed", "recorded synthetic history release is closed")
+            authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
         if self.live_release is not None:
             self.check_release(request, grant)
         if self.quarantined or (isinstance(self.propose, HolmesChat) and not self.propose.available):
@@ -203,6 +217,11 @@ class HolmesWorkloadTrial:
     async def _run(self, request, body, target, duration, require_open, grant):
         try:
             capture = await self.collect(target, body.time_range, duration)
+            if self.recorded_history and (
+                any(item.source != RECORDED_HISTORY_SOURCE for item in capture.observations)
+                or any(ref.source != RECORDED_HISTORY_SOURCE for ref in capture.incomplete_evidence)
+            ):
+                raise ValueError("recorded history profile received another source")
             log_facts = any(item.signal == "log-observation" or item.log_provenance is not None
                             or "synthetic_startup_blocked" in item.facts for item in capture.observations)
             log_scope = log_facts or any(ref.type == "log-observation" for ref in capture.incomplete_evidence)
@@ -211,12 +230,16 @@ class HolmesWorkloadTrial:
                 raise diagnostic_error(403, "model_release_closed", "development memory data release is closed")
             if log_scope and self.live_release is not None:
                 raise diagnostic_error(403, "model_release_closed", "synthetic log data release is closed")
-            packet = None if log_scope or memory_refs else release_packet(target, capture)
+            packet = None if self.recorded_history or log_scope or memory_refs else release_packet(target, capture)
             # Core checks evidence integrity and exact target binding before hosted release.
             await self.verify(target, capture, None)
             require_open()
             outcome = None
-            if memory_refs:
+            if self.recorded_history:
+                authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
+                outcome = await self.verify(target, capture, "recorded_history")
+                require_open()
+            elif memory_refs:
                 authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
             elif log_scope:
                 authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
@@ -237,6 +260,15 @@ class HolmesWorkloadTrial:
             "provider_capabilities": CAPABILITIES,
             "evidence": [item.ref() for item in capture.observations] + list(capture.incomplete_evidence),
         }
+        if self.recorded_history:
+            result["symptoms"] = ["Recorded synthetic observations describe past points and cannot establish current workload state or causality."]
+            if outcome is not None:
+                _, supports, counters = outcome
+                result["symptoms"].extend([
+                    f"Evidence of the earlier image-pull fault: {', '.join(supports)}.",
+                    f"Counter-evidence that the fault persisted: {', '.join(counters)}.",
+                ])
+            return WorkloadInvestigation.model_validate(result)
         if memory_refs:
             evidence_labels = {"wp14-memory-support": "Supporting evidence", "wp14-memory-counter": "Counter-evidence"}
             result["symptoms"] = [
