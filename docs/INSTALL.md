@@ -77,8 +77,10 @@ files in this checkout and the approved external inputs below.
    fail before collection. An authorized request with model release closed
    must return `403 model_release_closed`.
 6. For a separately approved synthetic evaluation, use the protected Holmes
-   model Secret and a site Cilium policy allowing only the tested Anthropic
-   HTTPS destination. Keep the Holmes bearer and Anthropic credential separate.
+   model Secret and the reviewed `deploy/holmes/approved-model.network.yaml`
+   policy allowing only the Anthropic HTTPS destination. For that window apply
+   `deploy/holmes/approved-model.values.yaml` after the dark values to attach
+   the protected Secret reference. Keep the Holmes bearer and Anthropic credential separate.
    Configure `releaseSecret` ahead of the run with the Secret absent. Create the
    grant after the facade starts, using the process epoch in `/tmp/okai-epoch`,
    allowed targets, model, protected approval reference, start/end timestamps and

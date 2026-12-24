@@ -68,6 +68,14 @@ tls:
 additionalEnvVars:
 - name: ENABLED_BY_DEFAULT_TOOLSETS
   value: ''
+- name: LITELLM_TELEMETRY
+  value: 'False'
+- name: LITELLM_LOCAL_MODEL_COST_MAP
+  value: 'True'
+- name: OTEL_SDK_DISABLED
+  value: 'true'
+- name: ENABLE_ADMIN_API
+  value: 'false'
 modelList:
   okai-sonnet55:
     model: anthropic/claude-sonnet-5-5
@@ -85,3 +93,6 @@ containerSecurityContext:
     - ALL
 commonLabels:
   openkubes.io/evaluation: okai
+dnsConfig:
+  options:
+    - {name: ndots, value: "1"}
