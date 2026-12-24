@@ -23,6 +23,7 @@ from app import (
 
 REF_SOURCE = "wp02-recorded-fixture"
 LIVE_REF_SOURCE = "wp04b-live-synthetic"
+DEVELOPMENT_MEMORY_TYPE = "development-memory-observation"
 SERVICE_NO_ENDPOINTS = "The Service has no ready endpoints for its configured selector."
 ABSTENTION = "INSUFFICIENT_EVIDENCE: The authorized observations do not support a finding."
 CAPABILITIES = {
@@ -205,14 +206,19 @@ class HolmesWorkloadTrial:
             log_facts = any(item.signal == "log-observation" or item.log_provenance is not None
                             or "synthetic_startup_blocked" in item.facts for item in capture.observations)
             log_scope = log_facts or any(ref.type == "log-observation" for ref in capture.incomplete_evidence)
+            memory_refs = [ref for ref in capture.incomplete_evidence if ref.type == DEVELOPMENT_MEMORY_TYPE]
+            if memory_refs and self.live_release is not None:
+                raise diagnostic_error(403, "model_release_closed", "development memory data release is closed")
             if log_scope and self.live_release is not None:
                 raise diagnostic_error(403, "model_release_closed", "synthetic log data release is closed")
-            packet = None if log_scope else release_packet(target, capture)
+            packet = None if log_scope or memory_refs else release_packet(target, capture)
             # Core checks evidence integrity and exact target binding before hosted release.
             await self.verify(target, capture, None)
             require_open()
             outcome = None
-            if log_scope:
+            if memory_refs:
+                authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
+            elif log_scope:
                 authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
                 outcome = await self.verify(target, capture, "startup_gate" if log_facts else None)
             elif self.live_release is None or any(item.facts.get("window_covered") is True for item in capture.observations):
@@ -231,6 +237,12 @@ class HolmesWorkloadTrial:
             "provider_capabilities": CAPABILITIES,
             "evidence": [item.ref() for item in capture.observations] + list(capture.incomplete_evidence),
         }
+        if memory_refs:
+            evidence_labels = {"wp14-memory-support": "Supporting evidence", "wp14-memory-counter": "Counter-evidence"}
+            result["symptoms"] = [
+                "Development memory samples cannot establish OOM or another cause.",
+                *(f"{evidence_labels[ref.id]}: {ref.id}." for ref in memory_refs if ref.id in evidence_labels),
+            ]
         if outcome is not None:
             finding, supports, counters = outcome
             if finding == "abstain":
