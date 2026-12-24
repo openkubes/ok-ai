@@ -4,12 +4,12 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 import ssl
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from app import EvidenceRef, EvidenceStatus
-from holmes_trial import Capture, LIVE_REF_SOURCE, Observation, TimeWindow
+from holmes_trial import Capture, DEVELOPMENT_MEMORY_TYPE, LIVE_REF_SOURCE, Observation, TimeWindow
 from wp04b_live import facts_digest
 
 PATH = "/api/console-observed-state/v0alpha2"
@@ -19,6 +19,8 @@ UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 POD_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 CONTAINER_ID = re.compile(r"(containerd|cri-o|docker)://[a-f0-9]{64}")
 LOG_HEADER = "X-OpenKubes-Synthetic-Log-Uid"
+MEMORY_HEADER = "X-OpenKubes-Synthetic-Memory-Uid"
+MEMORY_SOURCE = "prometheus-development-unverified"
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,7 @@ class RegisteredResource:
     kind: str
     uid: str
     synthetic_log: SyntheticLogRegistration | None = None
+    synthetic_memory: bool = False
 
 
 def timestamp(value):
@@ -211,6 +214,54 @@ def log_evidence(target, registration, source, item, row, start, end):
                        facts, LIVE_REF_SOURCE, log_provenance=binding), None
 
 
+def memory_reference(target, role, status, reason, collected_at):
+    cluster, namespace, workload = (quote(value, safe="") for value in target)
+    uri = f"k8s://{cluster}/namespaces/{namespace}/workloads/{workload}/{DEVELOPMENT_MEMORY_TYPE}/{role}"
+    return EvidenceRef(id=f"wp14-memory-{role}", type=DEVELOPMENT_MEMORY_TYPE, source=MEMORY_SOURCE,
+                       status=status, reason=reason, collected_at=collected_at,
+                       uri=uri if status is EvidenceStatus.partial else None)
+
+
+def memory_evidence(target, registration, item, row, start, end):
+    def gap(reason, status=EvidenceStatus.unavailable):
+        return (memory_reference(target, "gap", status, reason, end),)
+
+    if not isinstance(row, dict) or row.get("status") != "observed":
+        if isinstance(row, dict) and row.get("status") == "partial":
+            return gap("Development memory series lacked fresh, complete samples.", EvidenceStatus.partial)
+        return gap("The development memory source was unavailable.")
+    _, namespace, deployment = target
+    identity = (row.get("namespace"), row.get("deployment"), row.get("deploymentUid"), row.get("container"))
+    pods = [pod for pod in item["pods"] if (pod["name"], pod["uid"]) == (row.get("pod"), row.get("podUid"))]
+    if (identity != (namespace, deployment, registration.uid, "fixture") or len(pods) != 1
+            or not any(container["name"] == "fixture" and container["state"] == "running"
+                       for container in pods[0]["containers"])
+            or row.get("unit") != "bytes" or row.get("source") != MEMORY_SOURCE):
+        return gap("Development memory target binding or units were invalid.")
+    try:
+        first, last = (timestamp(row.get(key)) for key in ("firstAt", "lastAt"))
+    except (TypeError, ValueError):
+        return gap("Development memory timestamps were invalid.")
+    if (type(row.get("sampleCount")) is not int or row["sampleCount"] not in (2, 3)
+            or not max(start, end - timedelta(seconds=62)) <= first < last <= end
+            or end - last > timedelta(seconds=27)
+            or type(row.get("high")) is not bool or type(row.get("low")) is not bool
+            or not (row["high"] or row["low"])):
+        return gap("Development memory samples were stale or insufficient.", EvidenceStatus.partial)
+    notes = []
+    if row["high"]:
+        notes.append(memory_reference(target, "support", EvidenceStatus.partial, (
+            "Development source. At least one sample reached the fixture threshold of 48 MiB. "
+            "Source provenance is unqualified."
+        ), last))
+    if row["low"]:
+        notes.append(memory_reference(target, "counter", EvidenceStatus.partial, (
+            "Development source. At least one sample was below the fixture threshold of 48 MiB. "
+            "Source provenance is unqualified."
+        ), last))
+    return tuple(notes)
+
+
 class ProducerSignals:
     def __init__(self, sources, registrations):
         self.sources = dict(sources)
@@ -231,6 +282,12 @@ class ProducerSignals:
                 or not UID.fullmatch(resource.uid))
                for (_, namespace, workload), resource in self.registrations.items()):
             raise ValueError("Synthetic log registration is outside the local fixture scope.")
+        if any(type(resource.synthetic_memory) is not bool or
+               (resource.synthetic_memory and (resource.kind != "Deployment" or resource.synthetic_log is not None
+                or target != ("okai-wp06-a", "okai-diagnostics-synthetic", "wp14-metrics")
+                or not UID.fullmatch(resource.uid)))
+               for target, resource in self.registrations.items()):
+            raise ValueError("Synthetic memory registration is outside the retained Kind fixture scope.")
 
     async def __call__(self, target, time_range, duration):
         cluster, namespace, workload = target
@@ -238,10 +295,16 @@ class ProducerSignals:
         source = self.sources[cluster]
         end = datetime.now(timezone.utc)
         if time_range == "P730D":
-            return self.capture(target, end - duration, end, [])
+            capture = self.capture(target, end - duration, end, [])
+            if registration.synthetic_memory:
+                ref = memory_reference(target, "gap", EvidenceStatus.unavailable, "Historical metrics are outside this development profile.", end)
+                return Capture(capture.window, capture.observations, (ref,))
+            return capture
         headers = {"X-OpenKubes-Cluster-Identity": "v1", "X-OpenKubes-Workload-Inventory": "v1"}
         if registration.synthetic_log is not None:
             headers[LOG_HEADER] = registration.uid
+        if registration.synthetic_memory:
+            headers[MEMORY_HEADER] = registration.uid
         async with httpx.AsyncClient(verify=source.tls, trust_env=False, follow_redirects=False, timeout=4) as session:
             async with session.stream("GET", source.origin + PATH, headers=headers) as response:
                 if response.status_code != 200 or response.headers.get("content-type") != PROFILE:
@@ -269,6 +332,8 @@ class ProducerSignals:
                 gaps.append(event_gap(target, end, EvidenceStatus.unavailable, reason))
             if registration.synthetic_log is not None:
                 gaps.append(log_gap(target, end, EvidenceStatus.unavailable, reason))
+            if registration.synthetic_memory:
+                gaps.append(memory_reference(target, "gap", EvidenceStatus.unavailable, reason, end))
             return Capture(capture.window, capture.observations, tuple(gaps))
         if registration.kind == "Service":
             item = exact_item(inventory.get("services", []), namespace, workload)
@@ -301,6 +366,8 @@ class ProducerSignals:
                 observations.append(log)
             else:
                 gaps.append(incomplete)
+        if registration.synthetic_memory:
+            gaps.extend(memory_evidence(target, registration, item, data.get("workloadMemory"), start, end))
         return Capture(capture.window, tuple(observations), tuple(gaps))
 
     @staticmethod

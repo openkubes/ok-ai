@@ -65,6 +65,8 @@ def source_registry(root):
         target = (row["cluster"], row["namespace"], row["workload"])
         if target in resources:
             raise ValueError("ambiguous target registration")
+        if "synthetic_memory" in row:
+            raise ValueError("The live installation cannot enroll the local development memory profile.")
         log = SyntheticLogRegistration(**row["synthetic_log"]) if "synthetic_log" in row else None
         resources[target] = RegisteredResource(row["kind"], row["uid"], log)
     if not sources or not resources:
