@@ -1,0 +1,5 @@
+ipam:
+  mode: kubernetes
+operator:
+  replicas: 1
+kubeProxyReplacement: false

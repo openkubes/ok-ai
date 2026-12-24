@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: okai-diagnostics-synthetic
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: okai-diagnostics-synthetic
+  name: wp01-healthy
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: wp01-healthy}
+  template:
+    metadata:
+      labels: {app: wp01-healthy}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: fixture
+          image: busybox:1.36
+          command: ["/bin/sh", "-c", "sleep 3600"]

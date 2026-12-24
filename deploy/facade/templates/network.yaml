@@ -1,0 +1,57 @@
+{{- include "okai.validatePeers" .Values.clientPeers }}
+{{- include "okai.validatePeers" .Values.nativeClientPeers }}
+{{- range .Values.producerEgress }}
+  {{- if or (not .to) (not .ports) }}
+    {{- fail "Producer egress requires scoped destinations and ports" }}
+  {{- end }}
+  {{- include "okai.validatePeers" .to }}
+  {{- range .ports }}
+    {{- if or (not .port) .endPort (ne (default "TCP" .protocol) "TCP") }}
+      {{- fail "Producer egress requires explicit individual TCP ports" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: okai-facade
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: okai-facade
+  policyTypes: [Ingress, Egress]
+  {{- if or .Values.clientPeers .Values.nativeClientPeers }}
+  ingress:
+  {{- end }}
+  {{- with .Values.clientPeers }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+  {{- end }}
+  {{- with .Values.nativeClientPeers }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 8081}
+  {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: holmes
+      ports:
+        - {protocol: TCP, port: 5050}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- with .Values.producerEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}

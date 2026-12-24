@@ -1,0 +1,18 @@
+image: ""
+# For an isolated, preloaded Kind image only.
+localImage: false
+timeoutSeconds: 300
+configMap: okai-facade-config
+servingSecret: okai-facade-serving-tls
+holmesCAConfigMap: okai-holmes-ca
+holmesAuthSecret: okai-holmes-api-auth
+coreSecret: okai-reasoning-core
+# Unset leaves model release closed. A grant is always bound to the current process epoch.
+releaseSecret: ""
+producerIdentities: []
+# Each Producer identity entry has name (same as registry source) and a Secret with
+# keys ca.crt, tls.crt and tls.key. This Secret is dedicated to that source.
+# Use narrow NetworkPolicy peers. The empty lists allow no external ingress or Producer egress.
+clientPeers: []
+nativeClientPeers: []
+producerEgress: []

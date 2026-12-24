@@ -1,0 +1,12 @@
+# Test-only route within the disposable Docker Kind bridge.
+apiVersion: v1
+kind: Service
+metadata:
+  name: okai-producer-kind
+  namespace: okai-diagnostics-synthetic
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/instance: okai-producer
+  ports:
+    - {name: https, protocol: TCP, port: 8443, targetPort: https, nodePort: 30443}

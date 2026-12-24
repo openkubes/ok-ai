@@ -1,0 +1,8 @@
+environmentId: okai-wp08-kind
+tenantId: okai-wp08-kind
+tls:
+  existingSecret: okai-producer-tls
+  clientIdentity: spiffe://openkubes.local/okai-wp08/facade
+workloadInventory:
+  okai-diagnostics-synthetic:
+    - wp01-healthy

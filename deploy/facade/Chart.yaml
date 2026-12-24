@@ -1,0 +1,6 @@
+apiVersion: v2
+name: okai-facade
+type: application
+description: Private, evaluation-only ADR-021 diagnostics facade
+version: 0.1.0
+appVersion: "1.1.0"

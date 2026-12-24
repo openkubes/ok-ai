@@ -1,0 +1,29 @@
+# Apply only during a separately authorized synthetic model window.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: okai-holmes-anthropic
+  namespace: okai-diagnostics-eval
+spec:
+  endpointSelector:
+    matchLabels:
+      app: holmes
+      openkubes.io/evaluation: okai
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - {port: "53", protocol: UDP}
+            - {port: "53", protocol: TCP}
+          rules:
+            dns:
+              - matchName: api.anthropic.com
+    - toFQDNs:
+        - matchName: api.anthropic.com
+      toPorts:
+        - ports:
+            - {port: "443", protocol: TCP}
+          serverNames: [api.anthropic.com]

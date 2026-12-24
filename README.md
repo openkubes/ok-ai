@@ -16,3 +16,10 @@ Keep contributions self-contained and suitable for public distribution. Use repo
 - Before publishing a branch or opening a pull request, review staged files, links, commit messages, and contribution metadata for internal references.
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+## WP08 diagnostics installation
+
+- [Installation and recovery](docs/INSTALL.md)
+- [Repository ownership and migration inventory](docs/WP08-INVENTORY.md)
+- [Deployable facade](deploy/facade) and [pinned upstream Holmes values](deploy/holmes/values.yaml)
+- [Profile A reference deployment](profiles/kagent)
