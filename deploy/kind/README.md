@@ -27,13 +27,20 @@ each caller is denied. Create the scoped test resources and certificates.
 ```sh
 python3 deploy/kind/prepare.py "$LAB" "$B_NODE_IP" "$NATIVE_PROFILE" "$CONSOLE_PROFILE"
 producer="$PLATFORM/platform/console/observed-state-producer"
-docker build -f "$producer/Containerfile" -t okai-wp08-producer:local "$producer"
+image=okai-wp08-producer:local
+docker build -f "$producer/Containerfile" -t "$image" "$producer"
 for side in a b; do
   cluster="okai-wp08-$side"
-  kind load docker-image --name "$cluster" okai-wp08-producer:local
+  kind load docker-image --name "$cluster" "$image"
+  loaded="docker.io/library/$image"
+  digest=$(docker exec "$cluster-control-plane" ctr -n k8s.io images ls |
+    awk -v ref="$loaded" '$1 == ref { print $3 }')
+  test -n "$digest"
+  immutable="docker.io/library/okai-wp08-producer@$digest"
+  docker exec "$cluster-control-plane" ctr -n k8s.io images tag "$loaded" "$immutable"
   helm --kubeconfig "$LAB/$side.kubeconfig" --kube-context "kind-$cluster" upgrade --install okai-producer \
     "$producer/chart" -n okai-diagnostics-synthetic -f deploy/kind/producer-values.yaml \
-    -f "$LAB/producer-$side-site.yaml" --set "clusterName=$cluster" --set image=okai-wp08-producer:local --wait
+    -f "$LAB/producer-$side-site.yaml" --set "clusterName=$cluster" --set "image=$immutable" --wait
 done
 ```
 
@@ -41,7 +48,8 @@ The A Producer allows ingress from the facade pod selector in
 `okai-diagnostics-eval`. The B Producer allows only the A node's private
 bridge IP; the fixture expects a local-only NodePort 30443 forwarding to B's
 existing Producer port 8443. The B NodePort must stay off host interfaces.
-A facade grants egress only to the A Producer service and B bridge address.
+Install `producer-b-nodeport.yaml` on B with the explicitly selected B kubeconfig.
+The facade grants egress only to the A Producer service and B bridge address.
 This route is for disposable Kind only. The site paths use the existing private
 routing and trust boundaries documented in [Install OKAI](../../docs/INSTALL.md).
 
