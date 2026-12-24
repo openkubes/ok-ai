@@ -55,6 +55,8 @@ class History:
     counter: tuple[Citation, ...]
     start: datetime
     end: datetime
+    supporting_claim: str = "earlier_image_pull_fault"
+    counter_to_claim: str = "fault_persisted_at_later_capture"
 
 
 @dataclass(frozen=True)
@@ -101,7 +103,16 @@ def project(binding: Binding, result: WorkloadInvestigation, proof: CoreProof) -
                 or provenance.get("deployment_uid") != binding.deployment_uid
                 or (item is not event and provenance.get("namespace_uid") != binding.namespace_uid)):
             raise PermissionError("Result unavailable")
+    # The Event has no namespace UID. The Core binds it to the earlier Pod,
+    # whose snapshot carries the enrolled namespace and Deployment UIDs.
+    earlier_pod = (fault.history_provenance or {}).get("pod_uid")
+    if not earlier_pod or (event.event_provenance or {}).get("involved_object_uid") != earlier_pod:
+        raise PermissionError("Result unavailable")
+    # WP14 recorded_history.state_observation defines these two booleans.
     if ([item.signal for item in observations] != ["recorded-fault-state", "event-observation", "recorded-recovery-state"]
+            or fault.facts.get("recorded_fault") is not True
+            or event.facts.get("registry_connection_refused") is not True
+            or later.facts.get("recorded_recovery") is not True
             or verdict != ["abstain", [fault.id, event.id], [later.id]]
             or not capture.window.start <= fault.collected_at == event.collected_at < later.collected_at <= capture.window.end):
         return None
@@ -187,16 +198,17 @@ class Conversation:
         answer = Answer(turn_id, "abstained", "The recorded evidence cannot establish that conclusion.")
         deadline = min(self._until, self._clock() + TURN_SECONDS)
         if self._history:
-            self._pending = asyncio.current_task()
+            self._pending = asyncio.create_task(recorded_intent(question))
             timeout = asyncio.timeout(deadline - self._clock())
             try:
                 async with timeout:
-                    intent = await recorded_intent(question)
-                if timeout.expired() or self._pending.cancelling():
+                    intent = await self._pending
+                if timeout.expired():
+                    raise TimeoutError("Turn expired")
+                if asyncio.current_task().cancelling() or self._pending.cancelling():
                     raise asyncio.CancelledError
             except (asyncio.CancelledError, Exception):
-                self._closed = True
-                self._history = None
+                self.close()
                 raise
             finally:
                 self._pending = None

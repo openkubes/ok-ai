@@ -8,6 +8,15 @@ Continuous coverage is unavailable. The diagnosis still abstains, and
 current health is unknown. A question about cause, current state, another
 target or remediation abstains without citations.
 
+The roles are relative to two explicit claims. Supporting references
+establish an earlier image-pull fault. The counter reference weighs
+against persistence at the later capture. WP14's synthetic
+`recorded_history.state_observation` requires an ImagePullBackOff
+observation with a replica deficit for the first fact and the requested
+ready count with a running container for the second. The verifier binds
+the Event to the earlier Pod in the enrolled namespace. The projection
+checks all three fact flags as well as the Core verdict.
+
 ## Authority and data flow
 
 1. The local harness runs one authenticated ADR-021 1.1.0 request over
@@ -26,6 +35,8 @@ target or remediation abstains without citations.
    answer reads and individual citations all recheck. The host calls
    close on logout, cancellation or withdrawal. A denial observed for
    the bound owner retires the handle. A foreign reader cannot use it.
+   Always use read or citation on subsequent access. Withdrawal cannot
+   retract an already delivered answer. Never serve a cached copy.
 4. Only the normalized reference metadata and times survive projection.
    Ambiguity or insufficient support yields abstention. An authorization
    failure returns no answer. A conversation expires within five minutes

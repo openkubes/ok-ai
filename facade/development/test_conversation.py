@@ -79,6 +79,8 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((answer.current_freshness, answer.continuous_coverage), ("unknown", "unavailable"))
             self.assertEqual(answer, self.turn.read(self.owner))
             history = answer.history
+            self.assertEqual(history.supporting_claim, "earlier_image_pull_fault")
+            self.assertEqual(history.counter_to_claim, "fault_persisted_at_later_capture")
             self.assertEqual([x.id for x in history.supporting], list(self.ids[:2]))
             self.assertEqual([x.id for x in history.counter], list(self.ids[2:]))
             self.assertLess(history.supporting[0].observed_at, history.counter[0].observed_at)
@@ -198,6 +200,32 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         for verdict in (None, ["abstain", [first.id, second.id], [first.id]], ["healthy", [], []]):
             turn = self.open(proof=replace(self.proof, verdict=verdict))
             self.assertIsNone((await turn.follow_up(self.owner, "Did it recover?")).history)
+
+    async def test_inconsistent_observation_facts_cannot_support_answer(self):
+        for index in range(3):
+            items = list(self.proof.capture.observations)
+            items[index] = replace(items[index], facts={})
+            capture = replace(self.proof.capture, observations=tuple(items))
+            turn = self.open(proof=replace(self.proof, capture=capture))
+            answer = await turn.follow_up(self.owner, "Did it recover?")
+            self.assertEqual(answer.outcome, "abstained")
+            self.assertIsNone(answer.history)
+        first, event, later = self.proof.capture.observations
+        foreign = replace(event, event_provenance={**event.event_provenance, "involved_object_uid": "other"})
+        with self.assertRaises(PermissionError):
+            self.open(proof=replace(self.proof, capture=replace(self.proof.capture, observations=(first, foreign, later))))
+
+    async def test_loop_timeout_cannot_publish_a_suppressed_cancellation(self):
+        async def late(_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "explain_history"
+
+        with patch("development.conversation.TURN_SECONDS", 0.02), patch("development.conversation.recorded_intent", late):
+            with self.assertRaisesRegex(TimeoutError, "Turn expired"):
+                await asyncio.wait_for(self.turn.follow_up(self.owner, "Did it recover?"), 1)
+        self.denied(self.turn, self.owner)
 
     async def test_cancel_concurrency_and_late_delivery(self):
         for mode in ("withdraw", "replace", "expire", "timeout", "cancel", "logout"):
