@@ -1,0 +1,134 @@
+{{- if ne .Release.Namespace "okai-diagnostics-eval" }}
+{{- fail "the qualified Holmes TLS origin requires the okai-diagnostics-eval namespace" }}
+{{- end }}
+{{- if and (not .Values.localImage) (not (regexMatch "@sha256:[0-9a-f]{64}$" .Values.image)) }}
+{{- fail "a verified immutable facade image reference is required" }}
+{{- end }}
+{{- if or (lt (int .Values.timeoutSeconds) 1) (gt (int .Values.timeoutSeconds) 3600) }}
+{{- fail "timeoutSeconds must be in the range 1–3600" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: okai-facade
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: okai-facade
+spec:
+  selector:
+    app.kubernetes.io/name: okai-facade
+  ports:
+    - name: https
+      port: 8080
+      targetPort: https
+    - name: native
+      port: 8081
+      targetPort: native
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: okai-facade
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: okai-facade
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: okai-facade
+    spec:
+      serviceAccountName: okai-facade
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      containers:
+        - name: facade
+          image: {{ required "image is required" .Values.image | quote }}
+          imagePullPolicy: {{ ternary "Never" "IfNotPresent" .Values.localImage }}
+          env:
+            - name: AGENT_TIMEOUT_SECONDS
+              value: {{ .Values.timeoutSeconds | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: https
+              containerPort: 8080
+            - name: native
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              port: https
+              path: /readyz
+          volumeMounts:
+            - {name: config, mountPath: /run/okai/config, readOnly: true}
+            - {name: core, mountPath: /run/okai/core, readOnly: true}
+            - {name: serving, mountPath: /run/okai/serving, readOnly: true}
+            - {name: holmes-ca, mountPath: /run/okai/holmes-ca, readOnly: true}
+            - {name: holmes-auth, mountPath: /run/okai/holmes-auth, readOnly: true}
+            - {name: release, mountPath: /run/okai/release, readOnly: true}
+            - {name: temp, mountPath: /tmp}
+            {{- range $index, $identity := .Values.producerIdentities }}
+            - name: producer-{{ $index }}
+              mountPath: /run/okai/producers/{{ $identity.name }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Values.configMap }}
+        - name: core
+          secret:
+            secretName: {{ .Values.coreSecret }}
+            defaultMode: 0440
+        - name: serving
+          secret:
+            secretName: {{ .Values.servingSecret }}
+            defaultMode: 0440
+        - name: holmes-ca
+          configMap:
+            name: {{ .Values.holmesCAConfigMap }}
+        - name: holmes-auth
+          secret:
+            secretName: {{ .Values.holmesAuthSecret }}
+            defaultMode: 0440
+            items:
+              - {key: apiKey, path: api-key}
+        - name: release
+          {{- if .Values.releaseSecret }}
+          secret:
+            secretName: {{ .Values.releaseSecret }}
+            defaultMode: 0440
+            optional: true
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: temp
+          emptyDir:
+            sizeLimit: 16Mi
+        {{- range $index, $identity := .Values.producerIdentities }}
+        - name: producer-{{ $index }}
+          secret:
+            secretName: {{ $identity.secret }}
+            defaultMode: 0440
+        {{- end }}

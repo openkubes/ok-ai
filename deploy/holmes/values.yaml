@@ -1,0 +1,87 @@
+registry: docker.io/robustadev
+image: holmes@sha256:4003351d21897f36d0b30b68a69574683f944246e018415bf90a600992de5a9a
+replicas: 1
+autoscaling:
+  enabled: false
+strategy:
+  type: Recreate
+createServiceAccount: false
+customServiceAccountName: okai-holmes-no-api
+enableAccountsCreate: false
+k8sRBAC: false
+networkPolicy:
+  enabled: false
+toolsets:
+  kubernetes/core:
+    enabled: false
+  kubernetes/logs:
+    enabled: false
+  robusta:
+    enabled: false
+  internet:
+    enabled: false
+  prometheus/metrics:
+    enabled: false
+  skills:
+    enabled: false
+  connectivity_check:
+    enabled: false
+  core_investigation:
+    enabled: false
+  bash:
+    enabled: false
+mcp_servers: {}
+mcpAddons:
+  auth:
+    enabled: false
+  aws:
+    enabled: false
+  gcp:
+    enabled: false
+  azure:
+    enabled: false
+  github:
+    enabled: false
+  gitlabMcp:
+    enabled: false
+  sentry:
+    enabled: false
+  prefect:
+    enabled: false
+  kubernetesRemediation:
+    enabled: false
+  kubernetes:
+    enabled: false
+  confluenceMcp:
+    enabled: false
+operator:
+  enabled: false
+enableTelemetry: false
+sentryDSN: ''
+logLevel: WARN
+apiAuth:
+  enabled: true
+  existingSecret: okai-holmes-api-auth
+tls:
+  enabled: true
+  secretName: okai-holmes-serving-tls
+additionalEnvVars:
+- name: ENABLED_BY_DEFAULT_TOOLSETS
+  value: ''
+modelList:
+  okai-sonnet55:
+    model: anthropic/claude-sonnet-5-5
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+commonLabels:
+  openkubes.io/evaluation: okai

@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: okai-diagnostics-eval
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: okai-holmes-no-api
+  namespace: okai-diagnostics-eval
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: okai-default-deny
+  namespace: okai-diagnostics-eval
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: okai-holmes
+  namespace: okai-diagnostics-eval
+spec:
+  podSelector:
+    matchLabels:
+      app: holmes
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: okai-facade
+      ports:
+        - {protocol: TCP, port: 5050}

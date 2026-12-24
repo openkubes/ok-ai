@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+destination=${1:?pass an existing download directory}
+archive="$destination/holmes-0.50.0.tgz"
+curl --fail --silent --show-error --location --proto '=https' --max-time 60 \
+  https://robusta-charts.storage.googleapis.com/holmes-0.50.0.tgz -o "$archive"
+printf '%s  %s\n' 287dccfd001a095e49f71f34c77b6fe6540e010122790182bcea76e6d2602c3a "$archive" | shasum -a 256 -c
