@@ -33,6 +33,7 @@ FINDINGS = {
     "healthy": "The Deployment has the requested number of ready replicas.",
     "crash_loop": "The container repeatedly exits during startup and Kubernetes is backing off restarts.",
     "image_pull": "Kubernetes could not pull the image and is backing off image pulls.",
+    "startup_gate": "The running synthetic workload reports a blocked startup gate.",
     "selector_mismatch": "The Service selector matches no Pod and the Service has no endpoints.",
 }
 ALLOWED_FACTS = {
@@ -53,12 +54,15 @@ class Observation:
     facts: dict[str, int | bool | str]
     source: str = REF_SOURCE
     event_provenance: dict[str, str] | None = None
+    log_provenance: dict[str, str] | None = None
 
     @property
     def verification_data(self) -> dict:
-        if self.event_provenance is None:
-            return self.facts
-        return {**self.facts, "event_provenance": self.event_provenance}
+        if self.event_provenance is not None:
+            return {**self.facts, "event_provenance": self.event_provenance}
+        if self.log_provenance is not None:
+            return {**self.facts, "log_provenance": self.log_provenance}
+        return self.facts
 
     @property
     def uri(self) -> str:
@@ -198,12 +202,20 @@ class HolmesWorkloadTrial:
     async def _run(self, request, body, target, duration, require_open, grant):
         try:
             capture = await self.collect(target, body.time_range, duration)
-            packet = release_packet(target, capture)
+            log_facts = any(item.signal == "log-observation" or item.log_provenance is not None
+                            or "synthetic_startup_blocked" in item.facts for item in capture.observations)
+            log_scope = log_facts or any(ref.type == "log-observation" for ref in capture.incomplete_evidence)
+            if log_scope and self.live_release is not None:
+                raise diagnostic_error(403, "model_release_closed", "synthetic log data release is closed")
+            packet = None if log_scope else release_packet(target, capture)
             # Core checks evidence integrity and exact target binding before hosted release.
             await self.verify(target, capture, None)
             require_open()
             outcome = None
-            if self.live_release is None or any(item.facts.get("window_covered") is True for item in capture.observations):
+            if log_scope:
+                authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
+                outcome = await self.verify(target, capture, "startup_gate" if log_facts else None)
+            elif self.live_release is None or any(item.facts.get("window_covered") is True for item in capture.observations):
                 authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
                 if self.live_release is not None:
                     self.check_release(request, grant, spend=True)
@@ -222,8 +234,10 @@ class HolmesWorkloadTrial:
         if outcome is not None:
             finding, supports, counters = outcome
             if finding == "abstain":
+                label = "Log supporting evidence" if any(item.signal == "log-observation"
+                                                         for item in capture.observations) else "Image-pull supporting evidence"
                 result["symptoms"] = [
-                    f"Image-pull supporting evidence: {', '.join(supports)}.",
+                    f"{label}: {', '.join(supports)}.",
                     f"Counter-evidence: {', '.join(counters)}.",
                 ]
                 return WorkloadInvestigation.model_validate(result)
@@ -286,13 +300,23 @@ async def worker_json(argv: tuple[str, ...], payload: dict) -> Any:
             await process.wait()
 
 
-def verifier(node: str, core: str, *, source: str = REF_SOURCE, event_identity=None):
+def verifier(node: str, core: str, *, source: str = REF_SOURCE, event_identity=None, log_registration=None):
     script = str(Path(__file__).with_name("holmes_trial_verify.mjs"))
 
     async def verify(target, capture, decision):
         if any(item.source != source for item in capture.observations):
             raise ValueError("unexpected workload evidence source")
+        expected_log = log_registration(target) if log_registration is not None else None
+        if expected_log is not None and decision != "startup_gate":
+            decision = None
         for item in capture.observations:
+            if item.log_provenance is not None:
+                binding = item.log_provenance
+                if (expected_log is None or event_identity is None
+                        or (binding["cluster_uid"], binding["deployment_uid"]) != event_identity(target)
+                        or (binding["pod"], binding["pod_uid"], binding["container"]) !=
+                           (expected_log.pod, expected_log.pod_uid, expected_log.container)):
+                    raise ValueError("log provenance differs from the enrolled target")
             if item.event_provenance is not None:
                 binding = item.event_provenance
                 if event_identity is None or (binding["cluster_uid"], binding["deployment_uid"]) != event_identity(target):

@@ -13,7 +13,7 @@ import uvicorn
 from app import AGENT_TIMEOUT, app
 from consumer_auth import ConsumerAuth
 from holmes_trial import HolmesChat, HolmesWorkloadTrial, LIVE_REF_SOURCE, install_workload_trial, verifier
-from producer_signals import ProducerSignals, ProducerSource, RegisteredResource
+from producer_signals import ProducerSignals, ProducerSource, RegisteredResource, SyntheticLogRegistration
 from wp04b_live import ModelRelease, read_json, stop_unconfirmed
 
 ROOT = Path("/run/okai")
@@ -65,7 +65,8 @@ def source_registry(root):
         target = (row["cluster"], row["namespace"], row["workload"])
         if target in resources:
             raise ValueError("ambiguous target registration")
-        resources[target] = RegisteredResource(row["kind"], row["uid"])
+        log = SyntheticLogRegistration(**row["synthetic_log"]) if "synthetic_log" in row else None
+        resources[target] = RegisteredResource(row["kind"], row["uid"], log)
     if not sources or not resources:
         raise ValueError("the installation requires an explicit source and workload registry")
     return ProducerSignals(sources, resources)
@@ -123,7 +124,8 @@ def create_app(root=ROOT, epoch_path=Path("/tmp/okai-epoch")):
                            tls_context=tls, stop_runtime=stop_unconfirmed),
         verify=verifier("/usr/local/bin/node", str(core / "verify.mjs"), source=LIVE_REF_SOURCE,
                         event_identity=lambda target: (collector.sources[target[0]].cluster_uid,
-                                                       collector.registrations[target].uid)),
+                                                       collector.registrations[target].uid),
+                        log_registration=lambda target: collector.registrations[target].synthetic_log),
         timeout=AGENT_TIMEOUT, live_release=release,
     )
     install_workload_trial(app, trial, evaluation_only=True)
