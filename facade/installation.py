@@ -6,6 +6,7 @@ import re
 import secrets
 import ssl
 import socket
+from tempfile import mkdtemp
 
 import uvicorn
 
@@ -20,11 +21,30 @@ HOLMES = "https://okai-holmes.okai-diagnostics-eval.svc.cluster.local:80"
 SOURCE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
 
-def verify_core(directory):
-    for line in Path(__file__).with_name("core.sha256").read_text().splitlines():
-        digest, name = line.split()
-        if sha256((directory / name).read_bytes()).hexdigest() != digest:
+def snapshot_core(directory, staging):
+    entries = [line.split() for line in Path(__file__).with_name("core.sha256").read_text().splitlines()]
+    names = {"canonical.mjs", "verify.mjs"}
+    if (len(entries) != len(names)
+            or any(len(entry) != 2 or not re.fullmatch(r"[a-f0-9]{64}", entry[0]) for entry in entries)
+            or {entry[1] for entry in entries} != names):
+        raise ValueError("invalid Reasoning Core pin manifest")
+
+    verified = {}
+    for digest, name in entries:
+        with (directory / name).open("rb") as source:
+            data = source.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024 or sha256(data).hexdigest() != digest:
             raise ValueError(f"Reasoning Core file failed its published pin: {name}")
+        verified[name] = data
+    # Kubernetes rotates projected Secret paths. Execute exactly the bytes
+    # checked above from process-private storage, never the projected paths.
+    snapshot = Path(mkdtemp(prefix="okai-core-", dir=staging))
+    for name, data in verified.items():
+        artifact = snapshot / name
+        artifact.write_bytes(data)
+        artifact.chmod(0o400)
+    snapshot.chmod(0o500)
+    return snapshot
 
 
 def source_registry(root):
@@ -91,8 +111,7 @@ def create_app(root=ROOT, epoch_path=Path("/tmp/okai-epoch")):
     bearer = (root / "holmes-auth/api-key").read_text().strip()
     if not bearer or any(x.isspace() for x in bearer):
         raise ValueError("invalid provider service credential")
-    core = root / "core"
-    verify_core(core)
+    core = snapshot_core(root / "core", epoch_path.parent)
     epoch = secrets.token_hex(24)
     release = ModelRelease(root / "release/release.json", epoch, target_grants=grants)
     trial = HolmesWorkloadTrial(
@@ -104,6 +123,7 @@ def create_app(root=ROOT, epoch_path=Path("/tmp/okai-epoch")):
     )
     install_workload_trial(app, trial, evaluation_only=True)
     epoch_path.write_text(epoch + "\n")
+    app.state.consumer_auth = None
     return PrivateListeners(app, console, native)
 
 
