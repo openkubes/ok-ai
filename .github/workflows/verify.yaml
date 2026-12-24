@@ -1,0 +1,59 @@
+name: verify
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-facade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the release image locally on the runner
+        run: docker build --build-arg VCS_REF="$(git rev-parse HEAD)" -t okai-facade:ci facade
+      - name: Test the facade and reference profile without network or credentials
+        run: |
+          offline=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+                   --tmpfs "/tmp:rw,noexec,nosuid" --env PYTHONPATH=/app:/app/tests
+                   --volume "$PWD/facade/tests:/app/tests:ro"
+                   --volume "$PWD/contract:/contract:ro"
+                   --volume "$PWD/profiles:/profiles:ro"
+                   --entrypoint python okai-facade:ci)
+          docker run "${offline[@]}" /app/tests/smoke_wp04b_image.py
+          docker run "${offline[@]}" -m unittest discover -s /app/tests -v
+          docker run --workdir /profiles/kagent/conformance "${offline[@]}" \
+            -m unittest discover -s tests -v
+
+  verify-installation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare the chart checks
+        run: |
+          helm version --short
+          python3 -m venv "$RUNNER_TEMP/okai-verify"
+          "$RUNNER_TEMP/okai-verify/bin/python" -m pip install --only-binary=:all: \
+            -r <(awk 'tolower($0) ~ /^pyyaml==/' facade/requirements.lock)
+      - name: Verify the contract pin, Helm package and safe rendering
+        run: |
+          printf '%s  %s\n' a8cff55430159bf54ef399566f8af821eaa295115134205af01c25fb01b026df contract/openapi.yaml | shasum -a 256 -c
+          deploy/bin/fetch-holmes "$RUNNER_TEMP"
+          helm lint deploy/facade --namespace okai-diagnostics-eval \
+            --set image=okai-facade:ci --set localImage=true
+          helm package deploy/facade --destination "$RUNNER_TEMP"
+          "$RUNNER_TEMP/okai-verify/bin/python" deploy/bin/check-render "$RUNNER_TEMP/holmes-0.50.0.tgz"
