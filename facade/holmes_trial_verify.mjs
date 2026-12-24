@@ -5,7 +5,8 @@ const { verifyInvestigation } = await import(pathToFileURL(process.argv[2]))
 const chunks = []
 for await (const chunk of process.stdin) chunks.push(chunk)
 const { target, evidence, decision, source } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-if (!["wp02-recorded-fixture", "wp04b-live-synthetic"].includes(source)) process.exit(2)
+const historical = source === 'wp14-recorded-synthetic-history'
+if (!historical && !["wp02-recorded-fixture", "wp04b-live-synthetic"].includes(source)) process.exit(2)
 const base = [target.cluster, target.namespace, target.workload].map(encodeURIComponent)
 const expected = `k8s://${base[0]}/namespaces/${base[1]}/workloads/${base[2]}/`
 const byField = new Map()
@@ -13,7 +14,7 @@ const uid = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 function boundEvent(item) {
   const binding = item.data.event_provenance
   if (binding === undefined) return true
-  return source === 'wp04b-live-synthetic' && item.type === 'event-observation'
+  return (historical || source === 'wp04b-live-synthetic') && item.type === 'event-observation'
     && item.data.registry_connection_refused === true
     && binding && binding.cluster === target.cluster && binding.namespace === target.namespace
     && binding.deployment === target.workload
@@ -42,11 +43,28 @@ function boundLog(item) {
     && Date.parse(binding.marker_at) <= Date.parse(binding.sample_end)
 }
 
+function boundHistory(item) {
+  const phase = item.type === 'recorded-fault-state' ? 'fault' : item.type === 'recorded-recovery-state' ? 'recovery' : undefined
+  const binding = item.data.history_provenance
+  if (!historical) return phase === undefined && binding === undefined
+  if (item.type === 'event-observation') return binding === undefined && item.data.event_provenance !== undefined
+  return !!phase && binding && typeof item.data[`recorded_${phase}`] === 'boolean'
+    && binding.cluster === target.cluster && binding.namespace === target.namespace && binding.deployment === target.workload
+    && ['cluster_uid', 'namespace_uid', 'deployment_uid', 'pod_uid', 'replica_set_uid']
+      .every((field) => typeof binding[field] === 'string' && uid.test(binding[field]))
+    && binding.captured_at === item.collectedAt && Number.isFinite(Date.parse(item.collectedAt))
+}
+
 for (const item of evidence) {
   for (const field of Object.keys(item.data)) {
+    if (field === "history_provenance") continue
     if (byField.has(field)) process.exit(2)
     byField.set(field, item.id)
   }
+}
+const recordedRule = {
+  supporting: [['recorded_fault', true], ['registry_connection_refused', true]],
+  counter: [['recorded_recovery', true]],
 }
 const gates = {
   healthy: {
@@ -71,7 +89,8 @@ const gates = {
     counter: [['endpoints', 1, 'gte']],
   },
 }
-const rules = Object.hasOwn(gates, decision) ? gates[decision] : null
+const rules = historical ? (decision === 'recorded_history' ? recordedRule : null)
+  : (Object.hasOwn(gates, decision) ? gates[decision] : null)
 const ids = (terms) => [...new Set(terms.map(([field]) => byField.get(field)).filter(Boolean))]
 const verify = (terms) => verifyInvestigation({
   target,
@@ -86,7 +105,7 @@ const verify = (terms) => verifyInvestigation({
     }],
     recommendations: [],
   },
-}, { bindEvidenceTarget: (_, item) => item.source === source && item.uri === expected + item.type && boundEvent(item) && boundLog(item) })
+}, { bindEvidenceTarget: (_, item) => item.source === source && item.uri === expected + item.type && boundEvent(item) && boundLog(item) && boundHistory(item) })
 const integrity = verify([])
 if (integrity.verification.basis !== 'established') process.exit(2)
 let result = null
@@ -104,7 +123,21 @@ if (rules) {
     const typedLog = decision === 'startup_gate' ? evidence.find((item) => item.data.log_provenance) : null
     if ((decision !== 'startup_gate' || (typedLog && supportIds.includes(typedLog.id)))
         && (!typedEvent || supportIds.includes(typedEvent.id))) {
-      if ((typedEvent || typedLog) && counterIds.length) result = ['abstain', supportIds, counterIds]
+      if (historical) {
+        const earlier = evidence.find((item) => item.type === 'recorded-fault-state')
+        const later = evidence.find((item) => item.type === 'recorded-recovery-state')
+        const event = evidence.find((item) => item.type === 'event-observation')
+        const before = earlier?.data.history_provenance
+        const after = later?.data.history_provenance
+        const binding = event?.data.event_provenance
+        if (evidence.length === 3 && before && after && binding && counterIds.length === 1
+            && ['cluster_uid', 'namespace_uid', 'deployment_uid'].every((field) => before[field] === after[field])
+            && ['cluster_uid', 'deployment_uid'].every((field) => before[field] === binding[field])
+            && before.pod_uid === binding.involved_object_uid && earlier.collectedAt === event.collectedAt
+            && Date.parse(earlier.collectedAt) < Date.parse(later.collectedAt)) {
+          result = ['abstain', supportIds, counterIds]
+        }
+      } else if ((typedEvent || typedLog) && counterIds.length) result = ['abstain', supportIds, counterIds]
       else if (!counterIds.some((id) => supportIds.includes(id))) result = [decision, supportIds, counterIds]
     }
   }

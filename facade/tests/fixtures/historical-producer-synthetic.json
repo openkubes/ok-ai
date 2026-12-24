@@ -1,0 +1,107 @@
+{
+  "profile": "wp14-recorded-synthetic-history",
+  "captures": [
+    {
+      "clusterIdentity": {
+        "kubeSystemUid": "synthetic-cluster-uid"
+      },
+      "namespaceUid": "synthetic-namespace-uid",
+      "workloadInventory": {
+        "schema": "openkubes.workload-inventory/v1",
+        "clusterId": "cluster-okai-wp06-a",
+        "status": "observed",
+        "observedAt": "2026-12-24T11:58:30Z",
+        "deployments": [
+          {
+            "name": "wp14-history",
+            "namespace": "okai-diagnostics-synthetic",
+            "uid": "synthetic-deployment-uid",
+            "desiredReplicas": 1,
+            "readyReplicas": 0,
+            "replicaSets": [
+              {
+                "name": "wp14-history-old",
+                "uid": "wp14-history-old-uid"
+              }
+            ],
+            "pods": [
+              {
+                "name": "wp14-history-pull",
+                "uid": "wp14-history-pull-uid",
+                "replicaSet": "wp14-history-old",
+                "replicaSetUid": "wp14-history-old-uid",
+                "containers": [
+                  {
+                    "name": "fixture",
+                    "state": "waiting",
+                    "reason": "ImagePullBackOff",
+                    "restartCount": 0,
+                    "previousExitCode": null,
+                    "ready": false
+                  }
+                ],
+                "events": [
+                  {
+                    "uid": "synthetic-pull-event",
+                    "involvedObjectUid": "wp14-history-pull-uid",
+                    "type": "Warning",
+                    "reason": "ErrImagePull",
+                    "observedAt": "2026-12-24T11:58:25Z",
+                    "count": 3,
+                    "registryConnectionRefused": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "clusterIdentity": {
+        "kubeSystemUid": "synthetic-cluster-uid"
+      },
+      "namespaceUid": "synthetic-namespace-uid",
+      "workloadInventory": {
+        "schema": "openkubes.workload-inventory/v1",
+        "clusterId": "cluster-okai-wp06-a",
+        "status": "observed",
+        "observedAt": "2026-12-24T11:59:30Z",
+        "deployments": [
+          {
+            "name": "wp14-history",
+            "namespace": "okai-diagnostics-synthetic",
+            "uid": "synthetic-deployment-uid",
+            "desiredReplicas": 1,
+            "readyReplicas": 1,
+            "replicaSets": [
+              {
+                "name": "wp14-history-new",
+                "uid": "wp14-history-new-uid"
+              }
+            ],
+            "pods": [
+              {
+                "name": "wp14-history-ready",
+                "uid": "wp14-history-ready-uid",
+                "replicaSet": "wp14-history-new",
+                "replicaSetUid": "wp14-history-new-uid",
+                "containers": [
+                  {
+                    "name": "fixture",
+                    "state": "running",
+                    "reason": null,
+                    "restartCount": 0,
+                    "previousExitCode": null,
+                    "ready": true
+                  }
+                ],
+                "events": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
