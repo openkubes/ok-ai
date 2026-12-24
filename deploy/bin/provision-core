@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+kubeconfig=${1:?pass the authorized kubeconfig}
+context=${2:?pass the selected context}
+source=${3:?pass the protected Core directory}
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+(cd "$source" && shasum -a 256 -c "$root/facade/core.sha256")
+kubectl --kubeconfig "$kubeconfig" --context "$context" -n okai-diagnostics-eval \
+  create secret generic okai-reasoning-core \
+  --from-file=verify.mjs="$source/verify.mjs" --from-file=canonical.mjs="$source/canonical.mjs"

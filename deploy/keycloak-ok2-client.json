@@ -1,0 +1,36 @@
+{
+  "clientId": "ok2",
+  "enabled": true,
+  "publicClient": true,
+  "standardFlowEnabled": true,
+  "directAccessGrantsEnabled": false,
+  "implicitFlowEnabled": false,
+  "serviceAccountsEnabled": false,
+  "fullScopeAllowed": false,
+  "redirectUris": ["http://127.0.0.1:58429/"],
+  "webOrigins": [],
+  "defaultClientScopes": ["basic"],
+  "optionalClientScopes": [],
+  "attributes": {
+    "pkce.code.challenge.method": "S256",
+    "access.token.lifespan": "60",
+    "access.token.header.type.rfc9068": "true",
+    "oauth2.device.authorization.grant.enabled": "false",
+    "oidc.ciba.grant.enabled": "false",
+    "standard.token.exchange.enabled": "false"
+  },
+  "protocol": "openid-connect",
+  "protocolMappers": [
+    {
+      "name": "diagnostics-audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {
+        "included.custom.audience": "openkubes-diagnostics",
+        "access.token.claim": "true",
+        "id.token.claim": "false",
+        "introspection.token.claim": "false"
+      }
+    }
+  ]
+}

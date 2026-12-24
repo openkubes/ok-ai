@@ -1,5 +1,6 @@
 """Provision disposable PKI and public bindings for two new WP08 Kind clusters."""
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ def write(path, data):
 
 def cert(root, name, san=None):
     key, crt, req, ext = (root / f"{name}.{suffix}" for suffix in ("key", "crt", "csr", "ext"))
+    if key.exists() and crt.exists():
+        return
     purpose = "serverAuth" if san else "clientAuth"
     ext.write_text(f"extendedKeyUsage={purpose}\n" + (f"subjectAltName={san}\n" if san else ""))
     run("openssl", "req", "-new", "-newkey", "rsa:2048", "-keyout", str(key),
@@ -35,6 +38,8 @@ def main():
     parser.add_argument("console_profile", type=Path, help="qualified Console technical profile")
     args = parser.parse_args()
     root = args.directory.resolve()
+    if not ipaddress.IPv4Address(args.producer_b_address).is_private:
+        raise ValueError("the fixture requires a private Kind node IP")
     repo = Path(__file__).resolve().parents[2]
 
     def k(letter, *command):
@@ -46,16 +51,16 @@ def main():
         return run(*kube, *command)
 
     def secret(letter, ns, name, files):
+        if k(letter, "-n", ns, "get", "secret", name, "--ignore-not-found", "-o", "name"):
+            return
         k(letter, "-n", ns, "create", "secret", "generic", name,
           *(f"--from-file={key}={root / filename}" for key, filename in files.items()))
 
     def tls(letter, ns, name, certname, **extra):
         secret(letter, ns, name, {"tls.crt": certname + ".crt", "tls.key": certname + ".key", **extra})
 
-    # Fail before touching Kubernetes if the protected directory was already provisioned.
-    if (root / "ca.key").exists():
-        raise ValueError("use a fresh protected lab directory")
-    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(root / "ca.key"),
+    if not (root / "ca.key").exists():
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(root / "ca.key"),
         "-out", str(root / "ca.crt"), "-subj", "/CN=WP08 disposable Kind CA", "-days", "2",
         "-noenc", "-quiet")
     ns = "okai-diagnostics-eval"
@@ -65,9 +70,11 @@ def main():
     cert(root, "holmes", "DNS:okai-holmes.okai-diagnostics-eval.svc.cluster.local")
     tls("a", ns, "okai-facade-serving-tls", "facade")
     tls("a", ns, "okai-holmes-serving-tls", "holmes")
-    (root / "holmes-api-key").write_text(secrets.token_urlsafe(32))
+    if not (root / "holmes-api-key").exists():
+        (root / "holmes-api-key").write_text(secrets.token_urlsafe(32))
     secret("a", ns, "okai-holmes-api-auth", {"apiKey": "holmes-api-key"})
-    k("a", "-n", ns, "create", "configmap", "okai-holmes-ca", f"--from-file=ca.crt={root / 'ca.crt'}")
+    if not k("a", "-n", ns, "get", "configmap", "okai-holmes-ca", "--ignore-not-found", "-o", "name"):
+        k("a", "-n", ns, "create", "configmap", "okai-holmes-ca", f"--from-file=ca.crt={root / 'ca.crt'}")
 
     registry = {"sources": {}, "resources": []}
     for letter in "ab":
@@ -93,9 +100,10 @@ def main():
         registry["resources"].append({"cluster": cluster, "namespace": fixture, "workload": "wp01-healthy",
                                       "kind": "Deployment", "uid": workload_uid})
     write(root / "registry.json", registry)
-    k("a", "-n", ns, "create", "configmap", "okai-facade-config",
-      f"--from-file=registry.json={root / 'registry.json'}",
-      f"--from-file=native.json={args.native_profile}", f"--from-file=console.json={args.console_profile}")
+    if not k("a", "-n", ns, "get", "configmap", "okai-facade-config", "--ignore-not-found", "-o", "name"):
+        k("a", "-n", ns, "create", "configmap", "okai-facade-config",
+          f"--from-file=registry.json={root / 'registry.json'}",
+          f"--from-file=native.json={args.native_profile}", f"--from-file=console.json={args.console_profile}")
     print("Provisioned a disposable CA, two Producer mTLS bindings and two public caller profiles.")
 
 
