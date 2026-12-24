@@ -9,6 +9,23 @@ if (!["wp02-recorded-fixture", "wp04b-live-synthetic"].includes(source)) process
 const base = [target.cluster, target.namespace, target.workload].map(encodeURIComponent)
 const expected = `k8s://${base[0]}/namespaces/${base[1]}/workloads/${base[2]}/`
 const byField = new Map()
+const uid = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+function boundEvent(item) {
+  const binding = item.data.event_provenance
+  if (binding === undefined) return true
+  return source === 'wp04b-live-synthetic' && item.type === 'event-observation'
+    && item.data.registry_connection_refused === true
+    && binding && binding.cluster === target.cluster && binding.namespace === target.namespace
+    && binding.deployment === target.workload
+    && ['cluster_uid', 'deployment_uid', 'involved_object_uid', 'event_uid']
+      .every((field) => typeof binding[field] === 'string' && uid.test(binding[field]))
+    && binding.capture_time === item.collectedAt
+    && Number.isFinite(Date.parse(binding.event_time))
+    && Date.parse(binding.event_time) <= Date.parse(binding.capture_time)
+    && Number.isFinite(Date.parse(binding.snapshot_time))
+    && Date.parse(binding.snapshot_time) <= Date.parse(binding.capture_time)
+}
+
 for (const item of evidence) {
   for (const field of Object.keys(item.data)) {
     if (byField.has(field)) process.exit(2)
@@ -49,7 +66,7 @@ const verify = (terms) => verifyInvestigation({
     }],
     recommendations: [],
   },
-}, { bindEvidenceTarget: (_, item) => item.source === source && item.uri === expected + item.type })
+}, { bindEvidenceTarget: (_, item) => item.source === source && item.uri === expected + item.type && boundEvent(item) })
 const integrity = verify([])
 if (integrity.verification.basis !== 'established') process.exit(2)
 let result = null
@@ -63,7 +80,11 @@ if (rules) {
     && counter.every(({ status }) => status === 'supported' || status === 'contradicted')) {
     const supportIds = ids(supporting)
     const counterIds = ids(rules.counter.filter((_, index) => counter[index].status === 'supported'))
-    if (!counterIds.some((id) => supportIds.includes(id))) result = [decision, supportIds, counterIds]
+    const typedEvent = decision === 'image_pull' ? evidence.find((item) => item.data.event_provenance) : null
+    if (!typedEvent || supportIds.includes(typedEvent.id)) {
+      if (typedEvent && counterIds.length) result = ['abstain', supportIds, counterIds]
+      else if (!counterIds.some((id) => supportIds.includes(id))) result = [decision, supportIds, counterIds]
+    }
   }
 }
 process.stdout.write(JSON.stringify(result))
