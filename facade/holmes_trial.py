@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Request
 
 from app import (
     MAX_AGENT_TIMEOUT_SECONDS, EvidenceRef, EvidenceStatus, InvestigateWorkloadInput, TimeWindow, WorkloadInvestigation,
-    _investigation_context, audit_consumer,
+    _investigation_context, audit_consumer, authorize_consumer,
 )
 
 
@@ -52,6 +52,13 @@ class Observation:
     digest: str
     facts: dict[str, int | bool | str]
     source: str = REF_SOURCE
+    event_provenance: dict[str, str] | None = None
+
+    @property
+    def verification_data(self) -> dict:
+        if self.event_provenance is None:
+            return self.facts
+        return {**self.facts, "event_provenance": self.event_provenance}
 
     @property
     def uri(self) -> str:
@@ -67,6 +74,7 @@ class Observation:
 class Capture:
     window: TimeWindow
     observations: tuple[Observation, ...]
+    incomplete_evidence: tuple[EvidenceRef, ...] = ()
 
 
 def diagnostic_error(status: int, code: str, message: str) -> HTTPException:
@@ -196,6 +204,7 @@ class HolmesWorkloadTrial:
             require_open()
             outcome = None
             if self.live_release is None or any(item.facts.get("window_covered") is True for item in capture.observations):
+                authorize_consumer(request, "investigate_workload", [target[0]], target[1], target[2])
                 if self.live_release is not None:
                     self.check_release(request, grant, spend=True)
                 audit_consumer(request, "wp04b_model_release_allowed" if self.live_release is not None else "wp02_model_release_allowed")
@@ -208,10 +217,16 @@ class HolmesWorkloadTrial:
             **_investigation_context(request, body, capture.window),
             "summary": ABSTENTION,
             "provider_capabilities": CAPABILITIES,
-            "evidence": [item.ref() for item in capture.observations],
+            "evidence": [item.ref() for item in capture.observations] + list(capture.incomplete_evidence),
         }
         if outcome is not None:
             finding, supports, counters = outcome
+            if finding == "abstain":
+                result["symptoms"] = [
+                    f"Image-pull supporting evidence: {', '.join(supports)}.",
+                    f"Counter-evidence: {', '.join(counters)}.",
+                ]
+                return WorkloadInvestigation.model_validate(result)
             summary = SERVICE_NO_ENDPOINTS if self.live_release is not None and finding == "selector_mismatch" else FINDINGS[finding]
             result["summary"] = summary
             if finding != "healthy":
@@ -271,12 +286,17 @@ async def worker_json(argv: tuple[str, ...], payload: dict) -> Any:
             await process.wait()
 
 
-def verifier(node: str, core: str, *, source: str = REF_SOURCE):
+def verifier(node: str, core: str, *, source: str = REF_SOURCE, event_identity=None):
     script = str(Path(__file__).with_name("holmes_trial_verify.mjs"))
 
     async def verify(target, capture, decision):
         if any(item.source != source for item in capture.observations):
             raise ValueError("unexpected workload evidence source")
+        for item in capture.observations:
+            if item.event_provenance is not None:
+                binding = item.event_provenance
+                if event_identity is None or (binding["cluster_uid"], binding["deployment_uid"]) != event_identity(target):
+                    raise ValueError("event provenance differs from the enrolled target")
         cluster, namespace, workload = target
         payload = {
             "target": {"cluster": cluster, "namespace": namespace, "workload": workload},
@@ -284,7 +304,7 @@ def verifier(node: str, core: str, *, source: str = REF_SOURCE):
             "source": source,
             "evidence": [{
                 "id": item.id, "type": item.signal, "source": item.source, "uri": item.uri,
-                "collectedAt": item.collected_at.isoformat(), "digest": item.digest, "data": item.facts,
+                "collectedAt": item.collected_at.isoformat(), "digest": item.digest, "data": item.verification_data,
             } for item in capture.observations],
         }
         return await worker_json((node, script, core), payload)

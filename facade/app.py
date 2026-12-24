@@ -1374,7 +1374,9 @@ async def investigate_workload(
     # Profile A route, authentication, and OpenAPI surface as the default.
     trial = getattr(request.app.state, "wp02_evaluation_trial", None)
     if trial is not None:
-        return await trial.investigate(request, body, duration)
+        result = await trial.investigate(request, body, duration)
+        authorize_consumer(request, "investigate_workload", [body.cluster], body.namespace, body.workload)
+        return result
     if request.state.consumer_auth.investigation_targets:
         raise HTTPException(503, detail={"code": "provider_unavailable",
                                          "message": "no scoped investigation provider is installed"})

@@ -57,7 +57,10 @@ def source_registry(root):
         identity = root / "producers" / cluster
         tls = ssl.create_default_context(cafile=str(identity / "ca.crt"))
         tls.load_cert_chain(identity / "tls.crt", identity / "tls.key")
-        sources[cluster] = ProducerSource(source["origin"], tls, source["cluster_uid"])
+        typed_events = source.get("typed_events", False)
+        if type(typed_events) is not bool:
+            raise ValueError("Producer typed_events must be a boolean")
+        sources[cluster] = ProducerSource(source["origin"], tls, source["cluster_uid"], typed_events)
     for row in registry["resources"]:
         target = (row["cluster"], row["namespace"], row["workload"])
         if target in resources:
@@ -118,7 +121,9 @@ def create_app(root=ROOT, epoch_path=Path("/tmp/okai-epoch")):
         target_grants=grants, release_grants=grants, collect=collector,
         propose=HolmesChat(origin=HOLMES, model="okai-sonnet55", bearer=bearer,
                            tls_context=tls, stop_runtime=stop_unconfirmed),
-        verify=verifier("/usr/local/bin/node", str(core / "verify.mjs"), source=LIVE_REF_SOURCE),
+        verify=verifier("/usr/local/bin/node", str(core / "verify.mjs"), source=LIVE_REF_SOURCE,
+                        event_identity=lambda target: (collector.sources[target[0]].cluster_uid,
+                                                       collector.registrations[target].uid)),
         timeout=AGENT_TIMEOUT, live_release=release,
     )
     install_workload_trial(app, trial, evaluation_only=True)

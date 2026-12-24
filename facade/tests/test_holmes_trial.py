@@ -47,7 +47,8 @@ def grant(workload="wp01-healthy", window="PT1H"):
 
 
 def scope_request(receive):
-    return Request({"type": "http", "state": {"invocation_id": "inv-test", "consumer_id": SUBJECT}}, receive)
+    return Request({"type": "http", "state": {"invocation_id": "inv-test", "consumer_id": SUBJECT,
+                                               "consumer_auth": fixture_auth(CLUSTER, NAMESPACE)}}, receive)
 
 
 class ContractTrialTests(unittest.TestCase):
@@ -88,6 +89,35 @@ class ContractTrialTests(unittest.TestCase):
             self.assertEqual(self.client.post(URL, json=fixture_body(), headers=self.headers).status_code, 403)
         for call in (collect, propose, verify):
             call.assert_not_awaited()
+
+    def test_target_withdrawal_denies_release_and_publication(self):
+        auth = app.state.consumer_auth
+        original_grants = auth.grants[SUBJECT]
+        self.addCleanup(auth.grants.__setitem__, SUBJECT, original_grants)
+        proof = observations(grant()[1], [("coverage", {"window_covered": True})])
+
+        async def collect(target, *_):
+            auth.grants[SUBJECT] = frozenset()
+            return proof
+
+        async def propose(_):
+            auth.grants[SUBJECT] = frozenset()
+            return "abstain"
+
+        for during_collection in (True, False):
+            with self.subTest(during_collection=during_collection):
+                auth.grants[SUBJECT] = original_grants
+                proposal = AsyncMock(side_effect=propose)
+                trial = HolmesWorkloadTrial(target_grants=[grant()], release_grants=[grant()],
+                                            collect=collect if during_collection else AsyncMock(return_value=proof),
+                                            propose=proposal, verify=AsyncMock(return_value=None))
+                with patch.object(app.state, "wp02_evaluation_trial", trial, create=True):
+                    result = self.client.post(URL, json=fixture_body(), headers=self.headers)
+                    self.assertEqual(result.status_code, 403)
+                    self.assertNotIn("evidence", result.json())
+                    self.assertEqual(proposal.await_count, 0 if during_collection else 1)
+                    self.assertEqual(self.client.post(URL, json=fixture_body(), headers=self.headers).status_code, 403)
+        auth.grants[SUBJECT] = original_grants
 
     def test_collector_cannot_release_another_workload_or_unapproved_fields(self):
         target = grant()[1]

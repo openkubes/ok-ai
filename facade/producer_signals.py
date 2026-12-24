@@ -2,17 +2,20 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import ssl
 from urllib.parse import urlsplit
 
 import httpx
 
+from app import EvidenceRef, EvidenceStatus
 from holmes_trial import Capture, LIVE_REF_SOURCE, Observation, TimeWindow
 from wp04b_live import facts_digest
 
 PATH = "/api/console-observed-state/v0alpha2"
 PROFILE = "application/json; profile=\"observed.openkubes.io/v0alpha2\""
 MAX_AGE = timedelta(seconds=15)
+UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class ProducerSource:
     origin: str
     tls: ssl.SSLContext
     cluster_uid: str
+    typed_events: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,7 +50,7 @@ def usable_count(value):
     return type(value) is int and 0 <= value <= 10000
 
 
-def deployment_signals(item, start, end):
+def deployment_signals(item, start, end, *, typed_events=False):
     desired, ready = item.get("desiredReplicas"), item.get("readyReplicas")
     if not usable_count(desired) or not usable_count(ready) or len(item["pods"]) != 1:
         return []
@@ -65,12 +69,78 @@ def deployment_signals(item, start, end):
         pod_facts["exit_code"] = previous_exit
     signals = [("deployment-status", {"desired_replicas": desired, "ready_replicas": ready}),
                ("pod-status", pod_facts)]
-    for event in pod.get("events") or []:
+    for event in ([] if typed_events else (pod.get("events") or [])):
         if (event.get("registryConnectionRefused") is True
                 and start <= timestamp(event["observedAt"]) <= end):
             signals.append(("event-observation", {"registry_connection_refused": True}))
             break
     return signals
+
+
+def event_gap(target, observed, status, reason):
+    ref = Observation("wp04b-event-observation", "event-observation", target, observed,
+                      "", {}, LIVE_REF_SOURCE)
+    return EvidenceRef(id=ref.id, type=ref.signal, source=ref.source, status=status,
+                       reason=reason, collected_at=observed,
+                       uri=ref.uri if status is EvidenceStatus.partial else None)
+
+
+def event_evidence(target, source, item, snapshot_time, start, end):
+    """Use one unambiguous refusal from the authenticated Producer's owned Pod."""
+    cluster, namespace, deployment = target
+
+    def incomplete(status, reason):
+        return None, event_gap(target, end, status, reason)
+
+    pods = item["pods"]
+    if len(pods) != 1 or len(pods[0]["containers"]) != 1:
+        return incomplete(EvidenceStatus.partial, "A single observed workload container is required.")
+    pod, = pods
+    projected_sets = item.get("replicaSets")
+    if not isinstance(projected_sets, list) or any(not isinstance(owner, dict) for owner in projected_sets):
+        return incomplete(EvidenceStatus.unavailable, "Event ownership could not be verified.")
+    replica_sets = [owner for owner in projected_sets
+                    if (owner.get("name"), owner.get("uid")) == (pod.get("replicaSet"), pod.get("replicaSetUid"))]
+    if len(replica_sets) != 1 or any(not isinstance(value, str) or not UID.fullmatch(value)
+                                    for value in (source.cluster_uid, item["uid"], pod.get("uid"), pod.get("replicaSetUid"))):
+        return incomplete(EvidenceStatus.unavailable, "Event ownership could not be verified.")
+    events = pod.get("events")
+    if events is None:
+        return incomplete(EvidenceStatus.unavailable, "The scoped Event read was incomplete or unavailable.")
+    if not isinstance(events, list) or len(events) > 20 or any(not isinstance(event, dict) for event in events):
+        return incomplete(EvidenceStatus.unavailable, "The scoped Event read was invalid.")
+    candidates = [event for event in events if event.get("registryConnectionRefused") is True]
+    if not candidates:
+        return incomplete(EvidenceStatus.partial, "No typed registry-refusal Event was observed in the scoped read.")
+    seen = set()
+    fresh = []
+    for event in candidates:
+        event_uid = event.get("uid")
+        if (event.get("involvedObjectUid") != pod["uid"] or not isinstance(event_uid, str)
+                or not UID.fullmatch(event_uid) or event_uid in seen or event.get("type") != "Warning"
+                or event.get("reason") not in ("Failed", "ErrImagePull")):
+            return incomplete(EvidenceStatus.unavailable, "Event identity or typing could not be verified.")
+        seen.add(event_uid)
+        try:
+            event_time = timestamp(event.get("observedAt"))
+        except (TypeError, ValueError):
+            return incomplete(EvidenceStatus.unavailable, "Event time could not be verified.")
+        if event_time > end:
+            return incomplete(EvidenceStatus.unavailable, "Event time is later than the capture.")
+        if max(start, end - MAX_AGE) <= event_time:
+            fresh.append((event_time, event_uid))
+    if not fresh:
+        return incomplete(EvidenceStatus.unavailable, "Typed Event observations were outside the fresh evidence window.")
+
+    event_time, event_uid = max(fresh)
+    binding = {"cluster": cluster, "cluster_uid": source.cluster_uid, "namespace": namespace,
+               "deployment": deployment, "deployment_uid": item["uid"], "involved_object_uid": pod["uid"],
+               "event_uid": event_uid, "event_time": event_time.isoformat(),
+               "snapshot_time": snapshot_time.isoformat(), "capture_time": end.isoformat()}
+    facts = {"registry_connection_refused": True}
+    digest = facts_digest({**facts, "event_provenance": binding})
+    return Observation("wp04b-event-observation", "event-observation", target, end,
+                       digest, facts, LIVE_REF_SOURCE, binding), None
 
 
 class ProducerSignals:
@@ -115,11 +185,14 @@ class ProducerSignals:
             raise ValueError("Producer cluster identity differs from its registration")
         end = datetime.now(timezone.utc)
         start = end - duration
-        if inventory["status"] != "observed":
-            return self.capture(target, start, end, [])
-        observed = timestamp(inventory["observedAt"])
-        if not max(start, end - MAX_AGE) <= observed <= end:
-            return self.capture(target, start, end, [])
+        typed_events = registration.kind == "Deployment" and source.typed_events
+        observed = timestamp(inventory["observedAt"]) if inventory["status"] == "observed" else None
+        if observed is None or not max(start, end - MAX_AGE) <= observed <= end:
+            capture = self.capture(target, start, end, [])
+            if typed_events:
+                gap = event_gap(target, end, EvidenceStatus.unavailable, "The Producer snapshot was stale or unavailable.")
+                return Capture(capture.window, capture.observations, (gap,))
+            return capture
         if registration.kind == "Service":
             item = exact_item(inventory.get("services", []), namespace, workload)
             if item["status"] != "observed":
@@ -133,10 +206,16 @@ class ProducerSignals:
             item = exact_item(inventory["deployments"], namespace, workload)
             if item["uid"] != registration.uid:
                 raise ValueError("Producer Deployment UID differs from its registration")
-            signals = deployment_signals(item, start, end)
+            signals = deployment_signals(item, start, end, typed_events=source.typed_events)
         if not max(start, end - MAX_AGE) <= observed <= end:
             signals = []
-        return self.capture(target, start, end, signals, observed)
+        capture = self.capture(target, start, end, signals, observed)
+        if not typed_events:
+            return capture
+        event, incomplete = event_evidence(target, source, item, observed, start, end)
+        if event is not None:
+            return Capture(capture.window, (*capture.observations, event))
+        return Capture(capture.window, capture.observations, (incomplete,))
 
     @staticmethod
     def capture(target, start, end, signals, observed=None):
