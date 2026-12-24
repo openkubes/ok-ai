@@ -16,6 +16,9 @@ PATH = "/api/console-observed-state/v0alpha2"
 PROFILE = "application/json; profile=\"observed.openkubes.io/v0alpha2\""
 MAX_AGE = timedelta(seconds=15)
 UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+POD_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+CONTAINER_ID = re.compile(r"(containerd|cri-o|docker)://[a-f0-9]{64}")
+LOG_HEADER = "X-OpenKubes-Synthetic-Log-Uid"
 
 
 @dataclass(frozen=True)
@@ -27,9 +30,23 @@ class ProducerSource:
 
 
 @dataclass(frozen=True)
+class SyntheticLogRegistration:
+    pod: str
+    pod_uid: str
+    container: str
+
+    def __post_init__(self):
+        if (not isinstance(self.pod, str) or not POD_NAME.fullmatch(self.pod)
+                or not self.pod.startswith("wp14-log-") or self.container != "fixture"
+                or not isinstance(self.pod_uid, str) or not UID.fullmatch(self.pod_uid)):
+            raise ValueError("Invalid synthetic log Pod and container registration.")
+
+
+@dataclass(frozen=True)
 class RegisteredResource:
     kind: str
     uid: str
+    synthetic_log: SyntheticLogRegistration | None = None
 
 
 def timestamp(value):
@@ -143,6 +160,57 @@ def event_evidence(target, source, item, snapshot_time, start, end):
                        digest, facts, LIVE_REF_SOURCE, binding), None
 
 
+def log_gap(target, end, status, reason):
+    ref = Observation("wp14-log-observation", "log-observation", target, end, "", {}, LIVE_REF_SOURCE)
+    return EvidenceRef(id=ref.id, type=ref.signal, source=ref.source, status=status,
+                       reason=reason, collected_at=end,
+                       uri=ref.uri if status is EvidenceStatus.partial else None)
+
+
+def log_evidence(target, registration, source, item, row, start, end):
+    config = registration.synthetic_log
+
+    def gap(status, reason):
+        return None, log_gap(target, end, status, reason)
+
+    if not isinstance(row, dict) or row.get("status") not in ("observed", "partial"):
+        return gap(EvidenceStatus.unavailable, "The bounded synthetic log read was unavailable.")
+    if row["status"] == "partial":
+        return gap(EvidenceStatus.partial, "The bounded sample contained no recognized synthetic log signal.")
+    cluster, namespace, deployment = target
+    pods = [pod for pod in item["pods"] if (pod["name"], pod["uid"]) == (config.pod, config.pod_uid)]
+    if (len(pods) != 1
+            or sum((owner["uid"], owner["name"]) == (pods[0]["replicaSetUid"], pods[0]["replicaSet"])
+                   for owner in item.get("replicaSets", [])) != 1
+            or not any(container["name"] == config.container and container["state"] == "running"
+                       for container in pods[0]["containers"])
+            or (row.get("namespace"), row.get("deployment"), row.get("deploymentUid"), row.get("pod"),
+                row.get("podUid"), row.get("container")) !=
+               (namespace, deployment, registration.uid, config.pod, config.pod_uid, config.container)
+            or not isinstance(row.get("containerId"), str) or not CONTAINER_ID.fullmatch(row["containerId"])
+            or row.get("signal") != "synthetic_startup_blocked"):
+        return gap(EvidenceStatus.unavailable, "The synthetic log identity could not be verified.")
+    try:
+        sample_start, sample_end, marker, started = (
+            timestamp(row.get(key)) for key in ("sampleStart", "sampleEnd", "markerAt", "containerStartedAt")
+        )
+    except (ValueError, TypeError):
+        return gap(EvidenceStatus.unavailable, "The synthetic log timestamps were invalid.")
+    if (not max(start, sample_start, started) <= marker <= sample_end <= end
+            or sample_end - sample_start > timedelta(seconds=32)
+            or end - sample_end > MAX_AGE):
+        return gap(EvidenceStatus.unavailable, "The synthetic log evidence was outside the bounded window.")
+    facts = {"synthetic_startup_blocked": True}
+    binding = {"cluster": cluster, "cluster_uid": source.cluster_uid, "namespace": namespace,
+               "deployment": deployment, "deployment_uid": registration.uid, "pod": config.pod,
+               "pod_uid": config.pod_uid, "container": config.container, "container_id": row["containerId"],
+               "container_started_at": started.isoformat(), "marker_at": marker.isoformat(),
+               "sample_start": sample_start.isoformat(), "sample_end": sample_end.isoformat()}
+    digest = facts_digest({**facts, "log_provenance": binding})
+    return Observation("wp14-log-observation", "log-observation", target, sample_end, digest,
+                       facts, LIVE_REF_SOURCE, log_provenance=binding), None
+
+
 class ProducerSignals:
     def __init__(self, sources, registrations):
         self.sources = dict(sources)
@@ -158,6 +226,11 @@ class ProducerSignals:
         if any(cluster not in self.sources or resource.kind not in {"Deployment", "Service"} or not resource.uid
                for (cluster, _, _), resource in self.registrations.items()):
             raise ValueError("Producer target registration has no trusted source or workload UID")
+        if any(resource.synthetic_log is not None and
+               (resource.kind != "Deployment" or (namespace, workload) != ("okai-diagnostics-synthetic", "wp14-log")
+                or not UID.fullmatch(resource.uid))
+               for (_, namespace, workload), resource in self.registrations.items()):
+            raise ValueError("Synthetic log registration is outside the local fixture scope.")
 
     async def __call__(self, target, time_range, duration):
         cluster, namespace, workload = target
@@ -166,10 +239,11 @@ class ProducerSignals:
         end = datetime.now(timezone.utc)
         if time_range == "P730D":
             return self.capture(target, end - duration, end, [])
+        headers = {"X-OpenKubes-Cluster-Identity": "v1", "X-OpenKubes-Workload-Inventory": "v1"}
+        if registration.synthetic_log is not None:
+            headers[LOG_HEADER] = registration.uid
         async with httpx.AsyncClient(verify=source.tls, trust_env=False, follow_redirects=False, timeout=4) as session:
-            async with session.stream("GET", source.origin + PATH, headers={
-                "X-OpenKubes-Cluster-Identity": "v1", "X-OpenKubes-Workload-Inventory": "v1",
-            }) as response:
+            async with session.stream("GET", source.origin + PATH, headers=headers) as response:
                 if response.status_code != 200 or response.headers.get("content-type") != PROFILE:
                     raise ValueError("Producer snapshot unavailable")
                 body = bytearray()
@@ -189,10 +263,13 @@ class ProducerSignals:
         observed = timestamp(inventory["observedAt"]) if inventory["status"] == "observed" else None
         if observed is None or not max(start, end - MAX_AGE) <= observed <= end:
             capture = self.capture(target, start, end, [])
+            reason = "The Producer snapshot was stale or unavailable."
+            gaps = []
             if typed_events:
-                gap = event_gap(target, end, EvidenceStatus.unavailable, "The Producer snapshot was stale or unavailable.")
-                return Capture(capture.window, capture.observations, (gap,))
-            return capture
+                gaps.append(event_gap(target, end, EvidenceStatus.unavailable, reason))
+            if registration.synthetic_log is not None:
+                gaps.append(log_gap(target, end, EvidenceStatus.unavailable, reason))
+            return Capture(capture.window, capture.observations, tuple(gaps))
         if registration.kind == "Service":
             item = exact_item(inventory.get("services", []), namespace, workload)
             if item["status"] != "observed":
@@ -210,12 +287,21 @@ class ProducerSignals:
         if not max(start, end - MAX_AGE) <= observed <= end:
             signals = []
         capture = self.capture(target, start, end, signals, observed)
-        if not typed_events:
-            return capture
-        event, incomplete = event_evidence(target, source, item, observed, start, end)
-        if event is not None:
-            return Capture(capture.window, (*capture.observations, event))
-        return Capture(capture.window, capture.observations, (incomplete,))
+        observations = list(capture.observations)
+        gaps = []
+        if typed_events:
+            event, incomplete = event_evidence(target, source, item, observed, start, end)
+            if event is not None:
+                observations.append(event)
+            else:
+                gaps.append(incomplete)
+        if registration.synthetic_log is not None:
+            log, incomplete = log_evidence(target, registration, source, item, data.get("workloadLog"), start, end)
+            if log is not None:
+                observations.append(log)
+            else:
+                gaps.append(incomplete)
+        return Capture(capture.window, tuple(observations), tuple(gaps))
 
     @staticmethod
     def capture(target, start, end, signals, observed=None):

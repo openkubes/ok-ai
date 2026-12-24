@@ -26,6 +26,22 @@ function boundEvent(item) {
     && Date.parse(binding.snapshot_time) <= Date.parse(binding.capture_time)
 }
 
+function boundLog(item) {
+  const binding = item.data.log_provenance
+  if (binding === undefined) return item.type !== 'log-observation'
+  return source === 'wp04b-live-synthetic' && item.type === 'log-observation'
+    && item.data.synthetic_startup_blocked === true && binding
+    && binding.cluster === target.cluster && binding.namespace === target.namespace
+    && binding.deployment === target.workload
+    && ['cluster_uid', 'deployment_uid', 'pod_uid', 'pod', 'container']
+      .every((field) => typeof binding[field] === 'string' && uid.test(binding[field]))
+    && typeof binding.container_id === 'string' && /^(containerd|docker|cri-o):\/\/[a-f0-9]{64}$/.test(binding.container_id)
+    && binding.sample_end === item.collectedAt
+    && Date.parse(binding.container_started_at) <= Date.parse(binding.marker_at)
+    && Date.parse(binding.sample_start) <= Date.parse(binding.marker_at)
+    && Date.parse(binding.marker_at) <= Date.parse(binding.sample_end)
+}
+
 for (const item of evidence) {
   for (const field of Object.keys(item.data)) {
     if (byField.has(field)) process.exit(2)
@@ -43,6 +59,10 @@ const gates = {
   },
   image_pull: {
     supporting: [['window_covered', true], ['waiting_reason', 'ImagePullBackOff'], ['registry_connection_refused', true]],
+    counter: [['ready_replicas', 1, 'gte']],
+  },
+  startup_gate: {
+    supporting: [['window_covered', true], ['waiting_reason', 'Running'], ['synthetic_startup_blocked', true]],
     counter: [['ready_replicas', 1, 'gte']],
   },
   selector_mismatch: {
@@ -66,7 +86,7 @@ const verify = (terms) => verifyInvestigation({
     }],
     recommendations: [],
   },
-}, { bindEvidenceTarget: (_, item) => item.source === source && item.uri === expected + item.type && boundEvent(item) })
+}, { bindEvidenceTarget: (_, item) => item.source === source && item.uri === expected + item.type && boundEvent(item) && boundLog(item) })
 const integrity = verify([])
 if (integrity.verification.basis !== 'established') process.exit(2)
 let result = null
@@ -81,8 +101,10 @@ if (rules) {
     const supportIds = ids(supporting)
     const counterIds = ids(rules.counter.filter((_, index) => counter[index].status === 'supported'))
     const typedEvent = decision === 'image_pull' ? evidence.find((item) => item.data.event_provenance) : null
-    if (!typedEvent || supportIds.includes(typedEvent.id)) {
-      if (typedEvent && counterIds.length) result = ['abstain', supportIds, counterIds]
+    const typedLog = decision === 'startup_gate' ? evidence.find((item) => item.data.log_provenance) : null
+    if ((decision !== 'startup_gate' || (typedLog && supportIds.includes(typedLog.id)))
+        && (!typedEvent || supportIds.includes(typedEvent.id))) {
+      if ((typedEvent || typedLog) && counterIds.length) result = ['abstain', supportIds, counterIds]
       else if (!counterIds.some((id) => supportIds.includes(id))) result = [decision, supportIds, counterIds]
     }
   }
