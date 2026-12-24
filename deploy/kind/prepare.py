@@ -16,14 +16,14 @@ def write(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
-def cert(root, name, san=None):
+def cert(root, name, san, *, client=False):
     key, crt, req, ext = (root / f"{name}.{suffix}" for suffix in ("key", "crt", "csr", "ext"))
     if key.exists() and crt.exists():
         return
-    purpose = "serverAuth" if san else "clientAuth"
-    ext.write_text(f"extendedKeyUsage={purpose}\n" + (f"subjectAltName={san}\n" if san else ""))
+    purpose = "clientAuth" if client else "serverAuth"
+    ext.write_text(f"extendedKeyUsage={purpose}\n" + f"subjectAltName={san}\n")
     run("openssl", "req", "-new", "-newkey", "rsa:2048", "-keyout", str(key),
-        "-out", str(req), "-noenc", "-subj", "/CN=" + (name if san else "okai-facade"),
+        "-out", str(req), "-noenc", "-subj", "/CN=" + name,
         "-batch", "-quiet")
     run("openssl", "x509", "-req", "-in", str(req), "-CA", str(root / "ca.crt"),
         "-CAkey", str(root / "ca.key"), "-set_serial", "0x" + secrets.token_hex(16),
@@ -87,7 +87,7 @@ def main():
                   else "IP:" + args.producer_b_address)
         cert(root, "producer-" + letter, server)
         tls(letter, fixture, "okai-producer-tls", "producer-" + letter, **{"client-ca.crt": "ca.crt"})
-        cert(root, "producer-client-" + letter)
+        cert(root, "producer-client-" + letter, "URI:spiffe://openkubes.local/okai-wp08/facade", client=True)
         tls("a", ns, "okai-facade-producer-" + letter, "producer-client-" + letter,
             **{"ca.crt": "ca.crt"})
 
