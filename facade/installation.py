@@ -127,16 +127,20 @@ def create_app(root=ROOT, epoch_path=Path("/tmp/okai-epoch")):
     return PrivateListeners(app, console, native)
 
 
-if __name__ == "__main__":
-    config = uvicorn.Config(create_app(), access_log=False,
-                            ssl_certfile=str(ROOT / "serving/tls.crt"),
-                            ssl_keyfile=str(ROOT / "serving/tls.key"),
+def serve(root=ROOT, epoch_path=Path("/tmp/okai-epoch"), host="0.0.0.0"):
+    config = uvicorn.Config(create_app(root, epoch_path), access_log=False,
+                            ssl_certfile=str(root / "serving/tls.crt"),
+                            ssl_keyfile=str(root / "serving/tls.key"),
                             timeout_graceful_shutdown=15, proxy_headers=False)
     with ExitStack() as stack:
         listeners = []
         for port in (8080, 8081):
             listener = stack.enter_context(socket.socket())
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(("0.0.0.0", port))
+            listener.bind((host, port))
             listeners.append(listener)
         uvicorn.Server(config).run(sockets=listeners)
+
+
+if __name__ == "__main__":
+    serve()
