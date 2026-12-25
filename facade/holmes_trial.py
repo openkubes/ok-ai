@@ -453,6 +453,11 @@ class HolmesChat:
                     "required": ["finding"], "properties": {"finding": {"type": "string", "enum": [*FINDINGS, "abstain"]}}},
             }},
         }
+        return decision_from_chat(await self._exchange(payload))
+
+    async def _exchange(self, payload: dict) -> dict:
+        if not self.available:
+            raise ValueError("the isolated HolmesGPT runtime is unavailable")
         try:
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None, verify=self.tls_context or True, transport=self.transport_factory() if self.transport_factory else None) as client:
                 async with client.stream("POST", self.origin + "/api/chat", json=payload,
@@ -466,7 +471,7 @@ class HolmesChat:
             body = json.loads(data)
             if self.usage_sink is not None and isinstance(body, dict):
                 self.usage_sink(body.get("metadata"))
-            return decision_from_chat(body)
+            return body
         except asyncio.CancelledError:
             await self._stop()
             raise

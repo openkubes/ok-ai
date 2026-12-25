@@ -160,7 +160,7 @@ class Conversation:
         self._history = None
         self._answer = None
         self._closed = False
-        self._used = False
+        self._turns = 0
         self._pending = None
         self._check(owner)
         self._history = project(binding, result, proof)
@@ -187,22 +187,33 @@ class Conversation:
             self.close()
             raise PermissionError("Conversation unavailable")
 
+    _limit = 1
+
+    def _budget(self):
+        return TURN_SECONDS
+
+    async def _respond(self, owner, question, turn_id):
+        if await recorded_intent(question) == "explain_history":
+            return Answer(turn_id, "observed",
+                          "An earlier image-pull fault and Event were recorded. The later ready snapshot "
+                          "weighs against persistence. Cause and current health remain unknown.", self._history)
+
     async def follow_up(self, owner: Owner, question: str) -> Answer:
         self._check(owner)
-        if self._used:
+        if self._pending is not None or self._turns >= self._limit:
             raise PermissionError("Turn unavailable")
         if not isinstance(question, str) or not 1 <= len(question) <= 256 or not question.strip():
             raise ValueError("Expected one bounded question")
-        self._used = True
+        self._turns += 1
         turn_id = str(uuid4())
         answer = Answer(turn_id, "abstained", "The recorded evidence cannot establish that conclusion.")
-        deadline = min(self._until, self._clock() + TURN_SECONDS)
+        deadline = min(self._until, self._clock() + self._budget())
         if self._history:
-            self._pending = asyncio.create_task(recorded_intent(question))
+            self._pending = asyncio.create_task(self._respond(owner, question, turn_id))
             timeout = asyncio.timeout(deadline - self._clock())
             try:
                 async with timeout:
-                    intent = await self._pending
+                    proposal = await self._pending
                 if timeout.expired():
                     raise TimeoutError("Turn expired")
                 if asyncio.current_task().cancelling() or self._pending.cancelling():
@@ -212,10 +223,8 @@ class Conversation:
                 raise
             finally:
                 self._pending = None
-            if intent == "explain_history":
-                answer = Answer(turn_id, "observed",
-                                "An earlier image-pull fault and Event were recorded. The later ready snapshot "
-                                "weighs against persistence. Cause and current health remain unknown.", self._history)
+            if proposal is not None:
+                answer = proposal
         self._check(owner)
         if self._clock() >= deadline:
             self.close()
