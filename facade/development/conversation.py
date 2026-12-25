@@ -135,15 +135,14 @@ async def recorded_intent(question: str) -> str:
     return "abstain"
 
 
-class Conversation:
+class BoundResult:
     """Server-held, single-use handle. Only the server supplies owner and policy.
 
     authorize must check current session, target, result and all cited IDs
     together. Deadlines are absolute values in the injected monotonic clock.
     """
 
-    def __init__(self, binding: Binding, result: WorkloadInvestigation, proof: CoreProof,
-                 authorize: Callable[[Binding, tuple[str, ...]], bool], *,
+    def __init__(self, binding: Binding, authorize: Callable[[Binding, tuple[str, ...]], bool], *,
                  session_until: float, result_until: float, clock=monotonic):
         owner = binding.owner
         fields = (owner.identity, owner.provider, owner.subject, owner.session, owner.epoch, owner.environment,
@@ -162,8 +161,6 @@ class Conversation:
         self._closed = False
         self._turns = 0
         self._pending = None
-        self._check(owner)
-        self._history = project(binding, result, proof)
         self._check(owner)
 
     def close(self):
@@ -186,6 +183,29 @@ class Conversation:
         if not allowed or self._closed:
             self.close()
             raise PermissionError("Conversation unavailable")
+
+    def read(self, owner: Owner) -> Answer:
+        self._check(owner)
+        if self._answer is None:
+            raise PermissionError("Turn unavailable")
+        return self._answer
+
+    def citation(self, owner: Owner, invocation_id: str, evidence_id: str) -> Citation:
+        history = self.read(owner).history
+        if history and invocation_id == self._binding.invocation_id:
+            for ref in history.supporting + history.counter:
+                if ref.id == evidence_id:
+                    return ref
+        raise PermissionError("Citation unavailable")
+
+
+class Conversation(BoundResult):
+    def __init__(self, binding: Binding, result: WorkloadInvestigation, proof: CoreProof,
+                 authorize: Callable[[Binding, tuple[str, ...]], bool], *,
+                 session_until: float, result_until: float, clock=monotonic):
+        super().__init__(binding, authorize, session_until=session_until, result_until=result_until, clock=clock)
+        self._history = project(binding, result, proof)
+        self._check(binding.owner)
 
     _limit = 1
 
@@ -231,17 +251,3 @@ class Conversation:
             raise TimeoutError("Turn expired")
         self._answer = answer
         return answer
-
-    def read(self, owner: Owner) -> Answer:
-        self._check(owner)
-        if self._answer is None:
-            raise PermissionError("Turn unavailable")
-        return self._answer
-
-    def citation(self, owner: Owner, invocation_id: str, evidence_id: str) -> Citation:
-        history = self.read(owner).history
-        if history and invocation_id == self._binding.invocation_id:
-            for ref in history.supporting + history.counter:
-                if ref.id == evidence_id:
-                    return ref
-        raise PermissionError("Citation unavailable")
