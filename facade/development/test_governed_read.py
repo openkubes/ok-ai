@@ -285,3 +285,60 @@ class GovernedTests(unittest.IsolatedAsyncioTestCase):
                 await self.handle.decide(self.owner, decision, approve=True)
             with self.assertRaises(PermissionError):
                 self.handle.read(self.owner)
+
+    def window(self, session=3600, result=600):
+        return GovernedRead(self.bound, self.refs, lambda b, t, ids: b == self.current and self.allowed.issuperset(ids), self.lookup, session_until=session, result_until=result, clock=lambda: self.now, fixture_window=True)
+
+    async def test_exact_120_never_executes(self):
+        h = self.window()
+        d = await h.propose(self.owner, self.chat)
+        self.assertEqual(h.approve_until, 120)
+        self.now = 120
+        with self.assertRaises(PermissionError):
+            await h.decide(self.owner, d, approve=True)
+        self.now = 1
+        with self.assertRaises(PermissionError):
+            await h.decide(self.owner, d, approve=True)
+        self.lookup.assert_not_called()
+
+    async def test_new_limits_never_reset(self):
+        for sess, res, end in [(3600, 600, 300), (200, 600, 200), (3600, 175, 175)]:
+            self.setUp()
+            h = self.window(sess, res)
+            d = await h.propose(self.owner, self.chat)
+            self.now = 119.9
+            a = await h.decide(self.owner, d, approve=True)
+            with self.assertRaises(PermissionError):
+                await h.decide(self.owner, d, approve=True)
+            self.now = end - 0.01
+            for _ in range(20):
+                self.assertEqual(h.read(self.owner), a)
+                h.citation(self.owner, self.bound.invocation_id, self.refs[0])
+            self.now = end
+            with self.assertRaises(PermissionError):
+                h.read(self.owner)
+            self.now = 121
+            with self.assertRaises(PermissionError):
+                h.citation(self.owner, self.bound.invocation_id, self.refs[0])
+            self.lookup.assert_awaited_once()
+
+    async def test_withdrawal_irreversible(self):
+        h = self.window()
+        d = await h.propose(self.owner, self.chat)
+        await h.decide(self.owner, d, approve=True)
+        self.now = 150
+        self.allowed.remove(self.refs[-1])
+        with self.assertRaises(PermissionError):
+            h.read(self.owner)
+        self.allowed.update(self.refs)
+        with self.assertRaises(PermissionError):
+            h.citation(self.owner, self.bound.invocation_id, self.refs[0])
+
+    async def test_result_expires_first(self):
+        h = self.window(result=18)
+        d = await h.propose(self.owner, self.chat)
+        self.assertEqual(h.approve_until, 18)
+        self.now = 18
+        with self.assertRaises(PermissionError):
+            await h.decide(self.owner, d, approve=True)
+        self.lookup.assert_not_called()

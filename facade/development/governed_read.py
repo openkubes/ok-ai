@@ -16,13 +16,13 @@ TOOL = "read_investigation_evidence"
 QUESTION = "Which observation supports the earlier image-pull fault, and what weighs against it persisting?"
 
 
-def payload(turn):
+def payload(turn, question=QUESTION):
     definition = {"name": TOOL, "mode": "pause",
                   "description": "Request one authorized evidence read of the selected result. No parameters.",
                   "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
     controls = {key: False for key in ("intro", "ask_user", "time_skills", "toolset_instructions", "permission_errors",
                 "general_instructions", "style_guide", "cluster_name", "todowrite_instructions", "todowrite_reminder")}
-    return {"model": MODEL, "ask": f"{QUESTION} [turn {turn}]", "stream": True,
+    return {"model": MODEL, "ask": f"{question} [turn {turn}]", "stream": True,
             "frontend_tools": [definition], "behavior_controls": controls,
             "additional_system_prompt": "Propose exactly one read_investigation_evidence call with {} to answer "
                                         "a question about the selected recorded investigation. Do not invent evidence."}
@@ -71,11 +71,11 @@ def pause_id(raw: bytes, ask: str) -> str:
     return call
 
 
-async def request_pause(chat: HolmesChat, turn: str):
+async def request_pause(chat: HolmesChat, turn: str, question=QUESTION):
     if (not chat.available or chat.model != MODEL or not chat.origin.startswith("http://127.0.0.1:")
             or chat.transport_factory is None or chat.tls_context is not None):
         raise ValueError("Expected isolated local Holmes")
-    request = payload(turn)
+    request = payload(turn, question)
     try:
         async with httpx.AsyncClient(transport=chat.transport_factory(), trust_env=False,
                                      follow_redirects=False, timeout=None) as client:
@@ -114,7 +114,7 @@ class GovernedRead(BoundResult):
     Only lookup may retrieve the corresponding result and private Core proof.
     """
     def __init__(self, binding: Binding, refs: tuple[str, ...], authorize, lookup, *,
-                 session_until: float, result_until: float, clock=monotonic):
+                 session_until: float, result_until: float, clock=monotonic, fixture_window=False):
         if (type(refs) is not tuple or len(refs) != 3 or not all(type(r) is str and r.strip() for r in refs)
                 or len(set(refs)) != 3):
             raise PermissionError("Invalid selection")
@@ -122,6 +122,8 @@ class GovernedRead(BoundResult):
         def current(selected, ids):
             return (not ids or ids == refs) and authorize(selected, TOOL, refs)
 
+        self._fixture_window = fixture_window is True
+        self.approve_until = None
         self._lookup = lookup
         self._decision = None
         super().__init__(binding, current, session_until=session_until, result_until=result_until, clock=clock)
@@ -148,15 +150,17 @@ class GovernedRead(BoundResult):
         finally:
             self._pending = None
 
-    async def propose(self, owner: Owner, chat: HolmesChat) -> Confirmation:
+    async def propose(self, owner: Owner, chat: HolmesChat, *, question=QUESTION) -> Confirmation:
         self._check(owner)
         if self._turns:
             raise PermissionError("Already proposed")
         self._turns = 1
         turn = str(uuid4())
         try:
-            call = await self._run(owner, lambda: request_pause(chat, turn), 60)
-            self._until = min(self._until, self._clock() + 30)
+            call = await self._run(owner, lambda: request_pause(chat, turn, question), 60)
+            self.approve_until = min(self._until, self._clock() + (120 if self._fixture_window else 30))
+            if not self._fixture_window:
+                self._until = self.approve_until
             self._decision = Confirmation(turn, call, str(uuid4()), self._binding.target, self._binding.investigation_id)
             return self._decision
         except (asyncio.CancelledError, Exception):
@@ -170,9 +174,13 @@ class GovernedRead(BoundResult):
         # No await between consuming the decision and checking the explicit action.
         pending, self._decision = self._decision, None
         try:
-            if type(decision) is not Confirmation or decision != pending or approve is not True:
+            if self._clock() >= self.approve_until or type(decision) is not Confirmation or decision != pending or approve is not True:
                 raise PermissionError("Read denied")
-            result, proof = await self._run(owner, lambda: self._lookup(self._binding), 4)
+            async def approved_lookup():
+                if self._clock() >= self.approve_until:
+                    raise PermissionError("Expired approval")
+                return await self._lookup(self._binding)
+            result, proof = await self._run(owner, approved_lookup, 4)
             self._history = project(self._binding, result, proof)
             self._check(owner)
             answer = Answer(pending.turn, "abstained", "Insufficient verified historical evidence.")
